@@ -68,7 +68,106 @@ describe("uniqueColumn", () => {
 	});
 });
 
+describe("uniqueColumn (review fixes)", () => {
+	it("rejects a compound index at runtime, pointing to uniqueRow", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			uniqueColumn: { teams: ["by_org_name"] } as any,
+		});
+
+		await t.run(async (ctx) => {
+			const error = await insert(ctx, "teams", { orgId: "org1", name: "a" }).catch((e) => e);
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+			expect(error?.data?.message).toMatch(/uniqueRow/);
+		});
+	});
+
+	it("enforces an index on a nested field", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, {
+			uniqueColumn: { users: ["by_profile_handle"] },
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "users", { email: "a@x.com", username: "a", profile: { handle: "sam" } });
+			const other = await insert(ctx, "users", {
+				email: "b@x.com",
+				username: "b",
+				profile: { handle: "lee" },
+			});
+
+			const insertError = await insert(ctx, "users", {
+				email: "c@x.com",
+				username: "c",
+				profile: { handle: "sam" },
+			}).catch((e) => e);
+			expect(insertError?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+
+			const patchError = await patch(ctx, "users", other, {
+				profile: { handle: "sam" },
+			}).catch((e) => e);
+			expect(patchError?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+
+			// Untouched nested field: allowed.
+			await patch(ctx, "users", other, { username: "bee" });
+		});
+	});
+
+	it("treats every matching row as a conflict on insert, even with custom identifiers", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			uniqueColumn: { users: [{ index: "by_email", identifiers: ["clerkId"] }] },
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "users", { email: "a@x.com", username: "a", clerkId: "c1" });
+			const error = await insert(ctx, "users", {
+				email: "a@x.com",
+				username: "a2",
+				clerkId: "c1",
+			}).catch((e) => e);
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+		});
+	});
+});
+
 describe("uniqueRow", () => {
+	it("enforces an index that includes a nested field", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, {
+			uniqueRow: { teams: ["by_org_code"] },
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "teams", { orgId: "org1", meta: { code: "A" } });
+			const other = await insert(ctx, "teams", { orgId: "org1", meta: { code: "B" } });
+
+			const insertError = await insert(ctx, "teams", { orgId: "org1", meta: { code: "A" } }).catch(
+				(e) => e,
+			);
+			expect(insertError?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+
+			// Patch touches only the nested part; orgId comes from the stored document.
+			const patchError = await patch(ctx, "teams", other, { meta: { code: "A" } }).catch((e) => e);
+			expect(patchError?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+		});
+	});
+
+	it("reports a wrong-table id from a direct verifier call as a verification error", async () => {
+		const t = convexTest(schema, modules);
+		const { verify } = verifyConfig(schema, {
+			uniqueRow: { teams: ["by_org_name"] },
+		});
+
+		await t.run(async (ctx) => {
+			const userId = await ctx.db.insert("users", { email: "a@x.com", username: "a" });
+			const error = await verify
+				.uniqueRow(ctx, "teams", userId as unknown as GenericId<"teams">, { name: "x" })
+				.catch((e) => e);
+			expect(error?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+		});
+	});
+
 	it("allows a patch that unsets an optional index field", async () => {
 		const t = convexTest(schema, modules);
 		const { insert, patch } = verifyConfig(schema, {
@@ -162,8 +261,12 @@ describe("patch", () => {
 			const postId = await ctx.db.insert("posts", { title: "t", slug: "s", authorId: "a" });
 			const wrongId = postId as unknown as GenericId<"users">;
 
-			await expect(patch(ctx, "users", wrongId, { status: "x" })).rejects.toThrow();
-			await expect(dangerouslyPatch(ctx, "users", wrongId, { status: "x" })).rejects.toThrow();
+			const patchError = await patch(ctx, "users", wrongId, { status: "x" }).catch((e) => e);
+			expect(patchError?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+			const dangerousError = await dangerouslyPatch(ctx, "users", wrongId, { status: "x" }).catch(
+				(e) => e,
+			);
+			expect(dangerousError?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
 			expect((await ctx.db.get("posts", postId))?.status).toBeUndefined();
 		});
 	});

@@ -12,11 +12,14 @@ export default defineSchema({
 		name: v.optional(v.string()),
 		status: v.optional(v.string()),
 		clerkId: v.optional(v.string()),
+		profile: v.optional(v.object({ handle: v.string() })),
 	})
 		.index("by_email", ["email"])
 		.index("by_username", ["username"])
 		// Index name intentionally does not match the column name.
-		.index("by_external_id", ["clerkId"]),
+		.index("by_external_id", ["clerkId"])
+		// Index on a nested field.
+		.index("by_profile_handle", ["profile.handle"]),
 
 	posts: defineTable({
 		title: v.string(),
@@ -39,5 +42,8 @@ export default defineSchema({
 	teams: defineTable({
 		orgId: v.string(),
 		name: v.optional(v.string()),
-	}).index("by_org_name", ["orgId", "name"]),
+		meta: v.optional(v.object({ code: v.string() })),
+	})
+		.index("by_org_name", ["orgId", "name"])
+		.index("by_org_code", ["orgId", "meta.code"]),
 });

@@ -230,7 +230,7 @@ Both `patch()` and `dangerouslyPatch()` check that the id belongs to the table y
 
 ## `uniqueRow`
 
-Enforces uniqueness across multiple columns using composite indexes. Useful for things like "unique slug per author" or "unique name per organization".
+Enforces uniqueness across multiple columns using composite indexes (two or more fields). Useful for things like "unique slug per author" or "unique name per organization". For a single column, use `uniqueColumn`.
 
 ### Usage
 
@@ -258,7 +258,7 @@ const { verify } = verifyConfig(schema, {
 });
 ```
 
-The `identifiers` option controls which fields are checked when determining if a conflicting row is actually the same document (useful during patch operations). `_id` is always included.
+The `identifiers` option controls which fields are checked when determining if a conflicting row is actually the same document during a patch. `_id` is always included. On insert, every matching row is a conflict.
 
 ### Missing and `null` values
 
@@ -279,7 +279,7 @@ A `patch()` that doesn't touch any field of the index skips the check, since it 
 
 ## `uniqueColumn`
 
-Enforces uniqueness on single columns using indexes. Useful for email addresses, usernames, slugs, etc.
+Enforces uniqueness on single columns using one-field indexes. Useful for email addresses, usernames, slugs, etc. For a combination of fields, use `uniqueRow`.
 
 ### Usage
 
@@ -292,15 +292,20 @@ const { verify } = verifyConfig(schema, {
 });
 ```
 
-The checked column is the first field of the index, read from your schema, so the index can have any name:
+The checked column is the index's field, read from your schema, so the index can have any name. Nested fields work too:
 
 ```ts
-users: defineTable({ email: v.string(), externalId: v.string() })
+users: defineTable({
+	email: v.string(),
+	externalId: v.string(),
+	profile: v.object({ handle: v.string() }),
+})
 	.index("by_email", ["email"]) // checks `email`
-	.index("by_clerk", ["externalId"]), // checks `externalId`
+	.index("by_clerk", ["externalId"]) // checks `externalId`
+	.index("by_handle", ["profile.handle"]), // checks the nested `profile.handle`
 ```
 
-Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules, and TypeScript rejects them.
+TypeScript only accepts one-field indexes here (and indexes with two or more fields in `uniqueRow`). Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules.
 
 ### With Options
 
@@ -504,6 +509,7 @@ Built-in validation extensions throw `ConvexError` with these codes:
 
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected
+- `ID_TABLE_MISMATCH_ERROR` - A patch was given an id from a different table
 
 ---
 

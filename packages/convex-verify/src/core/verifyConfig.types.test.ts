@@ -248,6 +248,26 @@ function assertInlineVerifyConfigTypes(
 		},
 	});
 
+	// uniqueColumn needs a one-field index, uniqueRow needs two or more.
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			// @ts-expect-error by_org_name has two fields: use uniqueRow
+			teams: ['by_org_name'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			// @ts-expect-error by_email has one field: use uniqueColumn
+			users: ['by_email'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueColumn: { users: ['by_profile_handle'] },
+		uniqueRow: { teams: ['by_org_code'] },
+	});
+
 	// @ts-expect-error defaultValues was not configured
 	void uniquenessOnly.config.defaultValues;
 }

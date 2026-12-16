@@ -121,14 +121,35 @@ export type UserIndexName<DM extends DMGeneric, K extends keyof DM> = Exclude<
 	SystemIndexName
 >;
 
+/**
+ * User indexes on table `K` with exactly one field. Convex appends
+ * `_creationTime` to every index's field list, so a one-field index is typed
+ * as `[field, "_creationTime"]`.
+ */
+export type SingleFieldIndexName<DM extends DMGeneric, K extends keyof DM> = {
+	[I in UserIndexName<DM, K>]: Indexes<NamedTableInfo<DM, K>>[I] extends readonly [
+		any,
+		'_creationTime',
+	]
+		? I
+		: never;
+}[UserIndexName<DM, K>];
+
+/** User indexes on table `K` with two or more fields. */
+export type MultiFieldIndexName<DM extends DMGeneric, K extends keyof DM> = Exclude<
+	UserIndexName<DM, K>,
+	SingleFieldIndexName<DM, K>
+>;
+
 export type IndexConfigEntry<
 	DM extends DMGeneric,
 	K extends keyof DM,
 	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
+	IndexName extends PropertyKey = UserIndexName<DM, K>,
 > =
-	| UserIndexName<DM, K>
+	| IndexName
 	| ({
-			index: UserIndexName<DM, K>;
+			index: IndexName;
 			identifiers?: (keyof NamedTableInfo<DM, K>['document'])[];
 	  } & Omit<Options, 'identifiers'>);
 
@@ -173,10 +194,12 @@ export type UniqueRowConfigOptions = IndexConfigBaseOptions & {
 	queryExistingWithNullish?: boolean;
 };
 
+/** `uniqueRow` takes indexes with two or more fields; use `uniqueColumn` for one field. */
 export type UniqueRowConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
 	DM,
 	K,
-	UniqueRowConfigOptions
+	UniqueRowConfigOptions,
+	MultiFieldIndexName<DM, K>
 >;
 
 export type UniqueRowConfigData<DM extends DMGeneric> = {
@@ -189,10 +212,12 @@ export type UniqueRowConfigData<DM extends DMGeneric> = {
 
 export type UniqueColumnConfigOptions = IndexConfigBaseOptions;
 
+/** `uniqueColumn` takes one-field indexes; use `uniqueRow` for a combination of fields. */
 export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
 	DM,
 	K,
-	UniqueColumnConfigOptions
+	UniqueColumnConfigOptions,
+	SingleFieldIndexName<DM, K>
 >;
 
 export type UniqueColumnConfigData<DM extends DMGeneric> = {

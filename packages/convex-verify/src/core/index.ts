@@ -44,6 +44,8 @@ export type {
 	NormalizedIndexConfig,
 	SystemIndexName,
 	UserIndexName,
+	SingleFieldIndexName,
+	MultiFieldIndexName,
 	// UniqueRow types
 	UniqueRowConfigOptions,
 	UniqueRowConfigEntry,

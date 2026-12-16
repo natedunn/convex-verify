@@ -9,6 +9,7 @@ import {
 import { GenericId } from 'convex/values';
 
 import {
+	assertIdInTable,
 	buildDefaultValuesVerifier,
 	buildProtectedColumnsVerifier,
 	buildUniqueColumnVerifier,
@@ -29,23 +30,6 @@ import {
 	VerifyConfigInput,
 	VerifyRegistry,
 } from './types';
-
-/**
- * Fails fast when `id` is not an id of `tableName`, before extensions and
- * uniqueness checks run against the wrong table. `ctx.db.patch(tableName, id)`
- * would reject it too, but only after that work.
- */
-const assertIdInTable = (
-	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
-	tableName: string,
-	id: string,
-) => {
-	if (ctx.db.normalizeId(tableName, id) === null) {
-		throw new Error(
-			`Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
-		);
-	}
-};
 
 export const verifyConfig = <
 	S extends GenericSchema,

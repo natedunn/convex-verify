@@ -8,7 +8,12 @@ import {
 } from 'convex/server';
 import { ConvexError } from 'convex/values';
 
-import { constructColumnData, constructIndexData } from '../utils/helpers';
+import {
+	constructColumnData,
+	constructIndexData,
+	readFieldPath,
+	topLevelField,
+} from '../utils/helpers';
 import {
 	DataModelForSchema,
 	DefaultValuesConfigInput,
@@ -135,6 +140,23 @@ export const buildProtectedColumnsVerifier = <
 
 type AnyDoc = Record<string, any> & { _id: string };
 
+/**
+ * Throws when `id` is not an id of `tableName`. Runs before any patch work, so
+ * extensions and uniqueness checks never run against the wrong table.
+ */
+export const assertIdInTable = (
+	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
+	tableName: string,
+	id: string,
+) => {
+	if (ctx.db.normalizeId(tableName, id) === null) {
+		throw new ConvexError({
+			message: `Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
+			code: 'ID_TABLE_MISMATCH_ERROR',
+		});
+	}
+};
+
 type FindConflictArgs = {
 	ctx: any;
 	tableName: string;
@@ -233,6 +255,11 @@ export const buildUniqueRowVerifier = <
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
+
+		if (operation === 'patch' && patchId) {
+			assertIdInTable(ctx, tableName, patchId);
+		}
+
 		const indexesData = constructIndexData<
 			S,
 			DataModel,
@@ -265,11 +292,11 @@ export const buildUniqueRowVerifier = <
 				}
 
 				// A patch that doesn't touch the index can't change whether the row is unique.
-				if (!fields.some((field) => field in data)) {
+				if (!fields.some((field) => topLevelField(field) in data)) {
 					continue;
 				}
 
-				if (fields.some((field) => !(field in data))) {
+				if (fields.some((field) => !(topLevelField(field) in data))) {
 					if (currentDoc === undefined) {
 						currentDoc = await ctx.db.get(tableName, patchId);
 					}
@@ -346,7 +373,12 @@ export const buildUniqueColumnVerifier = <
 	};
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const { ctx, tableName, patchId, onFail, data } = parseUniqueVerifyArgs(args);
+		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
+
+		if (operation === 'patch' && patchId) {
+			assertIdInTable(ctx, tableName, patchId);
+		}
+
 		const indexesData = constructIndexData<
 			S,
 			DataModel,
@@ -359,10 +391,16 @@ export const buildUniqueColumnVerifier = <
 		}
 
 		for (const { name, fields, identifiers } of indexesData) {
-			// The column is the index's first field, read from the schema rather than
-			// guessed from the index name, so `by_userEmail` on ["email"] works.
-			const columnName = fields[0];
-			const value = data[columnName];
+			// The column is read from the schema rather than guessed from the index
+			// name, so `by_userEmail` on ["email"] works.
+			if (fields.length !== 1) {
+				uniqueColumnError(
+					`Index [${name}] on table [${tableName}] has ${fields.length} fields. 'uniqueColumn' needs a one-field index; use 'uniqueRow' for a combination of fields.`,
+				);
+			}
+
+			const columnName = fields[0]!;
+			const value = readFieldPath(data, columnName);
 
 			if (value === undefined || value === null) {
 				continue;
@@ -373,7 +411,11 @@ export const buildUniqueColumnVerifier = <
 				tableName,
 				index: name,
 				columns: [{ column: columnName, value }],
-				isSameDocument: sameDocumentMatcher(identifiers, patchId, data),
+				// On insert, any row with the same value is a conflict.
+				isSameDocument:
+					operation === 'insert'
+						? () => false
+						: sameDocumentMatcher(identifiers, patchId, data),
 			});
 
 			if (!existing) {
