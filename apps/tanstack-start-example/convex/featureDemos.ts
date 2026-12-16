@@ -15,7 +15,7 @@ export const createDefaultProfile = mutation({
 	},
 	handler: async (ctx, args) => {
 		const id = await insert(ctx, "defaultProfiles", args);
-		return ctx.db.get(id);
+		return ctx.db.get("defaultProfiles", id);
 	},
 });
 
@@ -42,7 +42,7 @@ export const createUniqueEmailUser = mutation({
 	},
 	handler: async (ctx, args) => {
 		const id = await insert(ctx, "uniqueEmailUsers", args);
-		return ctx.db.get(id);
+		return ctx.db.get("uniqueEmailUsers", id);
 	},
 });
 
@@ -61,7 +61,7 @@ export const createUniquePairEntry = mutation({
 	},
 	handler: async (ctx, args) => {
 		const id = await insert(ctx, "uniquePairEntries", args);
-		return ctx.db.get(id);
+		return ctx.db.get("uniquePairEntries", id);
 	},
 });
 
@@ -80,7 +80,7 @@ export const createProtectedDoc = mutation({
 	},
 	handler: async (ctx, args) => {
 		const id = await insert(ctx, "protectedDocs", args);
-		return ctx.db.get(id);
+		return ctx.db.get("protectedDocs", id);
 	},
 });
 
@@ -101,7 +101,7 @@ export const safePatchProtectedDoc = mutation({
 		await patch(ctx, "protectedDocs", args.id, filtered);
 		return {
 			filtered,
-			doc: await ctx.db.get(args.id),
+			doc: await ctx.db.get("protectedDocs", args.id),
 		};
 	},
 });
@@ -120,6 +120,6 @@ export const dangerousPatchProtectedDoc = mutation({
 			...(args.ownerId ? { ownerId: args.ownerId } : {}),
 		});
 
-		return ctx.db.get(args.id);
+		return ctx.db.get("protectedDocs", args.id);
 	},
 });
