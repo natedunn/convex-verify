@@ -10,6 +10,7 @@ import {
 	IndexConfigBaseOptions,
 	NormalizedIndexConfig,
 	normalizeIndexConfigEntry,
+	UniqueColumnConfigData,
 	UniqueRowConfigData,
 } from "../core/types";
 
@@ -91,7 +92,7 @@ export const constructIndexData = <
 >(
 	schema: S,
 	tableName: TN,
-	indexConfig?: UniqueRowConfigData<DataModel>,
+	indexConfig?: UniqueRowConfigData<DataModel> | UniqueColumnConfigData<DataModel>,
 ):
 	| (NormalizedIndexConfig<Options> & { name: string; fields: string[] })[]
 	| undefined => {

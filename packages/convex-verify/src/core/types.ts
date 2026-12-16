@@ -107,14 +107,28 @@ export type IndexConfigBaseOptions = {
 	identifiers?: string[];
 };
 
+/**
+ * Index names Convex creates on every table. They can't back a uniqueness rule:
+ * `_id` is already unique and `_creationTime` isn't a user field.
+ */
+export type SystemIndexName = 'by_id' | 'by_creation_time';
+
+/**
+ * Index names a user defined on table `K`, without Convex's system indexes.
+ */
+export type UserIndexName<DM extends DMGeneric, K extends keyof DM> = Exclude<
+	keyof Indexes<NamedTableInfo<DM, K>>,
+	SystemIndexName
+>;
+
 export type IndexConfigEntry<
 	DM extends DMGeneric,
 	K extends keyof DM,
 	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
 > =
-	| keyof Indexes<NamedTableInfo<DM, K>>
+	| UserIndexName<DM, K>
 	| ({
-			index: keyof Indexes<NamedTableInfo<DM, K>>;
+			index: UserIndexName<DM, K>;
 			identifiers?: (keyof NamedTableInfo<DM, K>['document'])[];
 	  } & Omit<Options, 'identifiers'>);
 
@@ -150,6 +164,12 @@ export function normalizeIndexConfigEntry<
 // =============================================================================
 
 export type UniqueRowConfigOptions = IndexConfigBaseOptions & {
+	/**
+	 * By default a row is only checked when every field of the index has a
+	 * value, so rows with a missing (`undefined`) or `null` field never
+	 * conflict, like SQL's `NULLS DISTINCT`. Set this to `true` to treat missing
+	 * and `null` values as ordinary values, like `NULLS NOT DISTINCT`.
+	 */
 	queryExistingWithNullish?: boolean;
 };
 

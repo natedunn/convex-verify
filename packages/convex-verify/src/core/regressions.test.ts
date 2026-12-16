@@ -1,0 +1,170 @@
+import { convexTest } from "convex-test";
+import { GenericId } from "convex/values";
+import { describe, expect, it } from "vitest";
+
+import { modules } from "../__tests__/modules";
+import schema from "../__tests__/schema";
+import { verifyConfig } from "./verifyConfig";
+
+describe("uniqueColumn", () => {
+	it("reads the column from the index definition, not the index name", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			uniqueColumn: { users: ["by_external_id"] },
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "users", {
+				email: "a@example.com",
+				username: "a",
+				clerkId: "user_123",
+			});
+
+			await expect(
+				insert(ctx, "users", {
+					email: "b@example.com",
+					username: "b",
+					clerkId: "user_123",
+				}),
+			).rejects.toThrow(/clerkId/);
+		});
+	});
+
+	it("reports a uniqueness error when duplicates already exist", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			uniqueColumn: { users: ["by_email"] },
+		});
+
+		await t.run(async (ctx) => {
+			// Duplicates written before the rule existed.
+			await ctx.db.insert("users", { email: "dup@example.com", username: "one" });
+			await ctx.db.insert("users", { email: "dup@example.com", username: "two" });
+
+			const error = await insert(ctx, "users", {
+				email: "dup@example.com",
+				username: "three",
+			}).catch((e) => e);
+
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+		});
+	});
+
+	it("rejects a patch onto a value held by another row even if this row also holds it", async () => {
+		const t = convexTest(schema, modules);
+		const { patch } = verifyConfig(schema, {
+			uniqueColumn: { users: ["by_email"] },
+		});
+
+		await t.run(async (ctx) => {
+			const first = await ctx.db.insert("users", { email: "dup@example.com", username: "one" });
+			await ctx.db.insert("users", { email: "dup@example.com", username: "two" });
+
+			const error = await patch(ctx, "users", first, { email: "dup@example.com" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+		});
+	});
+});
+
+describe("uniqueRow", () => {
+	it("allows a patch that unsets an optional index field", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, {
+			uniqueRow: { teams: ["by_org_name"] },
+		});
+
+		await t.run(async (ctx) => {
+			const id = await insert(ctx, "teams", { orgId: "org1", name: "core" });
+			await patch(ctx, "teams", id, { name: undefined });
+			expect((await ctx.db.get("teams", id))?.name).toBeUndefined();
+		});
+	});
+
+	it("treats missing values as distinct by default", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			uniqueRow: { teams: ["by_org_name"] },
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "teams", { orgId: "org1" });
+			await insert(ctx, "teams", { orgId: "org1" });
+		});
+	});
+
+	it("treats missing values as equal with queryExistingWithNullish", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, {
+			uniqueRow: {
+				teams: [{ index: "by_org_name", queryExistingWithNullish: true }],
+			},
+		});
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "teams", { orgId: "org1" });
+			const error = await insert(ctx, "teams", { orgId: "org1" }).catch((e) => e);
+			expect(error?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+
+			const other = await insert(ctx, "teams", { orgId: "org1", name: "named" });
+			const patchError = await patch(ctx, "teams", other, { name: undefined }).catch(
+				(e) => e,
+			);
+			expect(patchError?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+		});
+	});
+
+	it("still detects a conflict when the first index match is the document being patched", async () => {
+		const t = convexTest(schema, modules);
+		const { patch } = verifyConfig(schema, {
+			uniqueRow: { posts: ["by_author_slug"] },
+		});
+
+		await t.run(async (ctx) => {
+			const first = await ctx.db.insert("posts", { title: "a", slug: "s", authorId: "x" });
+			await ctx.db.insert("posts", { title: "b", slug: "s", authorId: "x" });
+
+			const error = await patch(ctx, "posts", first, { slug: "s", authorId: "x" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+		});
+	});
+});
+
+describe("defaultValues", () => {
+	it("applies a default when the caller passes undefined explicitly", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			defaultValues: { posts: { status: "draft" } },
+		});
+
+		await t.run(async (ctx) => {
+			const maybeStatus: string | undefined = undefined;
+			const id = await insert(ctx, "posts", {
+				title: "t",
+				slug: "s",
+				authorId: "a",
+				status: maybeStatus,
+			});
+			expect((await ctx.db.get("posts", id))?.status).toBe("draft");
+		});
+	});
+});
+
+describe("patch", () => {
+	it("refuses an id that belongs to a different table", async () => {
+		const t = convexTest(schema, modules);
+		const { patch, dangerouslyPatch } = verifyConfig(schema, {});
+
+		await t.run(async (ctx) => {
+			const postId = await ctx.db.insert("posts", { title: "t", slug: "s", authorId: "a" });
+			const wrongId = postId as unknown as GenericId<"users">;
+
+			await expect(patch(ctx, "users", wrongId, { status: "x" })).rejects.toThrow();
+			await expect(dangerouslyPatch(ctx, "users", wrongId, { status: "x" })).rejects.toThrow();
+			expect((await ctx.db.get("posts", postId))?.status).toBeUndefined();
+		});
+	});
+});

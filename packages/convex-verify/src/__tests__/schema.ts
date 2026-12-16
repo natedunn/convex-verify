@@ -14,7 +14,9 @@ export default defineSchema({
 		clerkId: v.optional(v.string()),
 	})
 		.index("by_email", ["email"])
-		.index("by_username", ["username"]),
+		.index("by_username", ["username"])
+		// Index name intentionally does not match the column name.
+		.index("by_external_id", ["clerkId"]),
 
 	posts: defineTable({
 		title: v.string(),
@@ -33,4 +35,9 @@ export default defineSchema({
 		body: v.string(),
 		likes: v.optional(v.number()),
 	}).index("by_post", ["postId"]),
+
+	teams: defineTable({
+		orgId: v.string(),
+		name: v.optional(v.string()),
+	}).index("by_org_name", ["orgId", "name"]),
 });

@@ -227,6 +227,27 @@ function assertInlineVerifyConfigTypes(
 	// @ts-expect-error defaultValues was not configured
 	void uniquenessOnly.verify.defaultValues;
 
+	// Convex's built-in system indexes cannot back a uniqueness rule.
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			// @ts-expect-error by_creation_time is a system index
+			users: ['by_creation_time'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			// @ts-expect-error by_id is a system index
+			posts: ['by_id'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			users: [{ index: 'by_email', identifiers: ['clerkId'] }],
+		},
+	});
+
 	// @ts-expect-error defaultValues was not configured
 	void uniquenessOnly.config.defaultValues;
 }

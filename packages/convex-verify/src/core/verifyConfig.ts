@@ -30,6 +30,23 @@ import {
 	VerifyRegistry,
 } from './types';
 
+/**
+ * Fails fast when `id` is not an id of `tableName`, before extensions and
+ * uniqueness checks run against the wrong table. `ctx.db.patch(tableName, id)`
+ * would reject it too, but only after that work.
+ */
+const assertIdInTable = (
+	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
+	tableName: string,
+	id: string,
+) => {
+	if (ctx.db.normalizeId(tableName, id) === null) {
+		throw new Error(
+			`Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
+		);
+	}
+};
+
 export const verifyConfig = <
 	S extends GenericSchema,
 	SD extends SchemaDefinition<S, boolean>,
@@ -79,7 +96,7 @@ export const verifyConfig = <
 					uniqueColumn: buildUniqueColumnVerifier<
 						SD,
 						NonNullable<typeof configs.uniqueColumn>
-					>(configs.uniqueColumn),
+					>(_schema, configs.uniqueColumn),
 				}
 			: {}),
 	};
@@ -182,6 +199,8 @@ export const verifyConfig = <
 			onFail?: OnFailCallback<D>;
 		},
 	): Promise<void> => {
+		assertIdInTable(ctx, tableName, id);
+
 		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
 		const removedProtectedColumns = new Set<string>();
 
@@ -251,7 +270,7 @@ export const verifyConfig = <
 			});
 		}
 
-		await ctx.db.patch(id, verifiedData);
+		await ctx.db.patch(tableName, id, verifiedData);
 	};
 
 	const dangerouslyPatch = async <
@@ -266,6 +285,8 @@ export const verifyConfig = <
 			onFail?: OnFailCallback<D>;
 		},
 	): Promise<void> => {
+		assertIdInTable(ctx, tableName, id);
+
 		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
 
 		if (customExtensions.length > 0) {
@@ -304,7 +325,7 @@ export const verifyConfig = <
 			});
 		}
 
-		await ctx.db.patch(id, verifiedData);
+		await ctx.db.patch(tableName, id, verifiedData);
 	};
 
 	return {
