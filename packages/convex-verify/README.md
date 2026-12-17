@@ -216,8 +216,6 @@ The short form `verify.columns("posts", data)` is an insert without `ctx`, so it
 
 ---
 
-## `uniqueRow`---
-
 ## `uniqueRow`
 
 Enforces uniqueness across multiple columns using composite indexes (two or more fields). Useful for things like "unique slug per author" or "unique name per organization". For a single column, use `uniqueColumn`.
