@@ -3,6 +3,7 @@ import { GenericId } from 'convex/values';
 
 import schema from '../__tests__/schema';
 import { ColumnValueCtx, DataModelForSchema, MutationCtxForSchema } from './types';
+import { createExtension } from './plugin';
 import { verifyConfig } from './verifyConfig';
 
 // A value function written on its own, as the README shows it.
@@ -336,6 +337,65 @@ function assertInlineVerifyConfigTypes(
 }
 
 void assertInlineVerifyConfigTypes;
+
+function assertValueShapesAndUnionTables(
+	ctx: MutationCtxForSchema<typeof schema>,
+	eventId: GenericId<'events'>,
+) {
+	// Object, record, array and v.any() values keep the config's types: the
+	// columns with a value become optional on insert.
+	const shapes = verifyConfig(schema, {
+		columns: {
+			settings: {
+				meta: { value: { role: 'member', level: 1 } },
+				limits: { value: { seats: 5 } },
+				labels: { value: ['new'] },
+				extra: { value: { anything: [1, 'two'] } },
+			},
+			events: {
+				createdBy: { value: 'system', managedByConfigOnly: true, frozen: true },
+			},
+		},
+	});
+	void shapes.insert(ctx, 'settings', { title: 'Settings' });
+
+	// Union tables keep each member's columns, with and without rules.
+	void shapes.insert(ctx, 'events', { kind: 'click', x: 1 });
+	void shapes.insert(ctx, 'events', { kind: 'view', page: '/home' });
+	void shapes.patch(ctx, 'events', eventId, { x: 2 });
+	// @ts-expect-error a member's columns don't mix with another's
+	void shapes.insert(ctx, 'events', { kind: 'view', x: 1 });
+	// @ts-expect-error createdBy is managed in every member
+	void shapes.insert(ctx, 'events', { kind: 'click', x: 1, createdBy: 'me' });
+
+	const empty = verifyConfig(schema, {});
+	void empty.insert(ctx, 'events', { kind: 'click', x: 1 });
+	void empty.patch(ctx, 'events', eventId, { page: '/about' });
+
+	verifyConfig(schema, {
+		// @ts-expect-error a nested value of the wrong type
+		columns: { settings: { meta: { value: { role: 1, level: 1 } } } },
+	});
+	verifyConfig(schema, {
+		// @ts-expect-error an unknown rule key
+		columns: { settings: { title: { value: 'x', locked: true } } },
+	});
+
+	// verify.columns doesn't need schema or the patched id.
+	void shapes.verify.columns({ ctx, tableName: 'settings', operation: 'insert', data: { title: 't' } });
+	void shapes.verify.columns({ ctx, tableName: 'settings', operation: 'patch', data: { title: 't' } });
+
+	const bareFunction = (input: { data: unknown }) => input.data;
+	// @ts-expect-error extensions are made with createExtension
+	verifyConfig(schema, { extensions: [bareFunction] });
+	// @ts-expect-error extensions is an array
+	verifyConfig(schema, { extensions: createExtension(schema, (input) => input.data) });
+	void verifyConfig(schema, {
+		extensions: [createExtension(schema, (input) => input.data), createExtension((input) => input.data)],
+	});
+}
+
+void assertValueShapesAndUnionTables;
 
 describe('verifyConfig compile-time assertions', () => {
 	it('keeps the type assertions file in the runtime suite', () => {

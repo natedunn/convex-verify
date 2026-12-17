@@ -271,3 +271,61 @@ describe("patch", () => {
 		});
 	});
 });
+
+describe("value shapes", () => {
+	it("writes object, record, array and v.any() values", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			columns: {
+				settings: {
+					meta: { value: { role: "member", level: 1 } },
+					limits: { value: { seats: 5 } },
+					labels: { value: ["new"] },
+					extra: { value: { anything: [1, "two"] } },
+				},
+			},
+		});
+
+		await t.run(async (ctx) => {
+			const id = await insert(ctx, "settings", { title: "Settings" });
+			expect(await ctx.db.get("settings", id)).toMatchObject({
+				meta: { role: "member", level: 1 },
+				limits: { seats: 5 },
+				labels: ["new"],
+				extra: { anything: [1, "two"] },
+			});
+		});
+	});
+});
+
+describe("patch of a missing document", () => {
+	it("fails with Convex's own error, not a uniqueness error", async () => {
+		const t = convexTest(schema, modules);
+		const { patch } = verifyConfig(schema, { uniqueRow: { posts: ["by_author_slug"] } });
+
+		await t.run(async (ctx) => {
+			const id = await ctx.db.insert("posts", { title: "t", slug: "s", authorId: "a" });
+			await ctx.db.delete("posts", id);
+
+			// Only slug is passed, so the check would need the stored authorId.
+			const error = await patch(ctx, "posts", id, { slug: "new" }).catch((e) => e);
+			expect(error).toBeInstanceOf(Error);
+			expect(error?.data?.code).not.toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+		});
+	});
+});
+
+describe("direct uniqueness calls", () => {
+	it("refuse an empty patch id", async () => {
+		const t = convexTest(schema, modules);
+		const { verify } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
+
+		await t.run(async (ctx) => {
+			const error = await verify
+				.uniqueColumn(ctx, "users", "" as GenericId<"users">, { email: "a@x.com" })
+				.catch((e) => e);
+			expect(error?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+		});
+	});
+});
+

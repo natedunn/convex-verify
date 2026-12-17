@@ -211,9 +211,9 @@ type AnyDoc = Record<string, any> & { _id: string };
 export const assertIdInTable = (
 	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
 	tableName: string,
-	id: string,
+	id: unknown,
 ) => {
-	if (ctx.db.normalizeId(tableName, id) === null) {
+	if (typeof id !== 'string' || ctx.db.normalizeId(tableName, id) === null) {
 		throw new ConvexError({
 			message: `Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
 			code: 'ID_TABLE_MISMATCH_ERROR',
@@ -320,7 +320,7 @@ export const buildUniqueRowVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch' && patchId) {
+		if (operation === 'patch') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
@@ -344,7 +344,7 @@ export const buildUniqueRowVerifier = <
 
 			if (fields.length < 2) {
 				uniqueRowError(
-					`Error in 'verifyRowUniqueness()'. There must be two columns to test against. If you are attempting to enforce a unique column, use the 'uniqueColumn' config option.`,
+					`Index [${name}] on table [${tableName}] has ${fields.length} field. 'uniqueRow' needs an index with two or more fields; use 'uniqueColumn' for a single field.`,
 				);
 			}
 
@@ -365,8 +365,10 @@ export const buildUniqueRowVerifier = <
 						currentDoc = await ctx.db.get(tableName, patchId);
 					}
 
+					// The document is gone: nothing to compare, and the patch itself
+					// fails with Convex's own error.
 					if (!currentDoc) {
-						uniqueRowError(`No document found for id ${patchId}`);
+						continue;
 					}
 
 					row = { ...currentDoc, ...data };
@@ -439,7 +441,7 @@ export const buildUniqueColumnVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch' && patchId) {
+		if (operation === 'patch') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
