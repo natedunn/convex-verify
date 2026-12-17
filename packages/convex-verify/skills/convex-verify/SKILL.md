@@ -57,16 +57,16 @@ Then call `insert(ctx, "posts", data)` and `patch(ctx, "posts", id, data)` in mu
 
 Order: column rules → `extensions` → (patch: frozen check) → `uniqueRow` → `uniqueColumn` → the write.
 
-`dangerouslyInsert` and `dangerouslyPatch` lift `managedByConfigOnly` and `frozen`. Extensions and uniqueness checks still run.
+`dangerouslyInsert` and `dangerouslyPatch` let you pass `managedByConfigOnly` and `frozen` columns. Extensions and uniqueness checks still run. A managed column you leave out is still written from its `value`, on `dangerouslyPatch` too (unless it's frozen): pass the stored value to keep it.
 
 ## Hard rules
 
 1. **Route every write to a configured table through the helpers.** Direct `ctx.db.insert`/`patch`/`replace` calls skip the rules. There is no `replace` helper in 2.0: on a table with rules, use `patch`.
 2. **Never work around a convex-verify type error with a cast.** If TypeScript says `'authorId' does not exist in type ...` for a column that *is* in your schema, a column rule blocked it. The runtime refuses it anyway, with `COLUMN_RULE_ERROR`. Remove the column from the call. If the write really must set it (seeding, an import, a migration, an admin fix), use `dangerouslyInsert` or `dangerouslyPatch`. If product code routinely needs to change a frozen column, the column shouldn't be frozen: ask the user.
-3. **Write the fields out; don't forward objects.** TypeScript only catches a blocked column in an object literal. A variable or a spread that carries one compiles, then throws at runtime. `patch(ctx, "posts", id, args)` with `args.authorId` is an example. Pick the fields: `patch(ctx, "posts", id, { title: args.title })`.
+3. **Write the fields out unless the object can't hold a blocked column.** TypeScript only catches a blocked column in an object literal. A variable or a spread that carries one compiles, then throws at runtime, as with `patch(ctx, "posts", id, args)` when `args` has `authorId`. Forwarding `args` is fine when the mutation's validator has no blocked column. Otherwise pick the fields: `patch(ctx, "posts", id, { title: args.title })`.
 4. **`value` never backfills.** It fills new inserts only. Existing documents keep what they have, and the schema validator still applies to them.
 5. **Uniqueness needs an index in the schema first.** `uniqueColumn` takes one-field indexes; `uniqueRow` takes indexes with two or more fields. The checked fields are read from the index definition, not its name. Unknown index names are type errors.
-6. **Missing and `null` values never conflict** (like SQL `NULLS DISTINCT`) unless the entry sets `queryExistingWithNullish: true`.
+6. **Missing and `null` values never conflict** (like SQL `NULLS DISTINCT`). A `uniqueRow` entry can set `queryExistingWithNullish: true` to compare them as ordinary values; `uniqueColumn` has no such option.
 7. **Don't add locking around uniqueness.** The check and the write run in the same Convex mutation, which is a serializable transaction, so two concurrent writes can't both pass.
 8. **Normalize in an extension, not in each mutation.** Extensions run before the uniqueness checks, so lowercasing an email there makes `A@x.com` and `a@x.com` conflict.
 9. **convex-verify does not check who may write.** Authorization stays in your mutation, or in an extension.

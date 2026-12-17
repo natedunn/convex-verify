@@ -10,11 +10,13 @@ Read [new-project.md](new-project.md) first for how the config and helpers look.
 rg -n "db\.(insert|patch|replace)\(" convex/
 ```
 
-Also look for writes this search misses:
+It finds helpers that take a `db`, a destructured `const { db } = ctx`, and writes in `internalMutation`s, seeds and migrations under `convex/`. It misses:
 
-- helpers that take a `db` or `ctx` and write, such as `async function createPost(db: DatabaseWriter, ...)`;
-- a destructured `const { db } = ctx`;
-- writes in `internalMutation`s, seed scripts and migrations.
+- a writer under another name (`writer.insert(`) or destructured methods (`const { insert } = ctx.db`);
+- calls split across lines or with type arguments (`db.insert<"posts">(`);
+- scripts outside `convex/`.
+
+Search for those by hand.
 
 For each table, list:
 
@@ -86,6 +88,8 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
    		const duplicates: { email: string; id: string }[] = [];
    		let previous = lastEmail;
    		for (const user of page.page) {
+   			// Missing and null values never conflict, so they aren't duplicates.
+   			if (user.email === undefined || user.email === null) continue;
    			if (user.email === previous) duplicates.push({ email: user.email, id: user._id });
    			previous = user.email;
    		}
@@ -108,7 +112,7 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
 `value` only fills new inserts. It never backfills existing documents.
 
 - **The column is already in the schema and every document has it:** add the `value`. Callers may now leave the column out.
-- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `dangerouslyPatch`, since `patch` refuses those columns.
+- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `dangerouslyPatch`, since `patch` refuses those columns. `dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history.
 
 ### `managedByConfigOnly`
 

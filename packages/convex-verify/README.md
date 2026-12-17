@@ -139,8 +139,8 @@ const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = v
 | ------------------- | --------------------------------------------------------------------------------- |
 | `insert`            | Insert with column rules applied, then extensions and uniqueness checks           |
 | `patch`             | Patch with column rules applied, then extensions and uniqueness checks            |
-| `dangerouslyInsert` | Insert exactly what you pass, including `managedByConfigOnly` columns             |
-| `dangerouslyPatch`  | Patch exactly what you pass, including `frozen` and `managedByConfigOnly` columns |
+| `dangerouslyInsert` | Insert that may also set `managedByConfigOnly` columns                            |
+| `dangerouslyPatch`  | Patch that may also set `frozen` and `managedByConfigOnly` columns                |
 | `verify`            | Built-in verifier functions for configured features only                          |
 | `config`            | Passive typed snapshot of the built-in config that was passed in                  |
 
@@ -200,7 +200,7 @@ A plain `value` function only runs when the caller left the column out, so its r
 
 ### Escape hatches: `dangerouslyInsert()` and `dangerouslyPatch()`
 
-They write exactly what you pass, lifting both `managedByConfigOnly` and `frozen`. Nothing else is lifted: extensions and uniqueness checks still run, and a column you leave out still gets its value.
+They let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `insert()` and `patch()`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` still rewrites `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it.
 
 ```ts
 // Import a post and keep its original author and timestamp.
@@ -330,17 +330,19 @@ The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages
 
 Behaviour changes to check:
 
-- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `editableColumn` is gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript only catches object literals: forwarding an `args` object that still carries the column compiles, then throws.
+- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `onFail`'s `editableColumn` and `requiredColumn` are gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript only catches object literals: forwarding an `args` object that still carries the column compiles, then throws.
+- **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
 - **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.
 
 Uniqueness fixes that can refuse writes that 1.x allowed:
 
 - **`uniqueColumn` reads the checked field from the index definition**, not the index name minus `by_`. An index like `by_userEmail` on `email` enforced nothing in 1.x.
-- **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce only its first field.
-- **`queryExistingWithNullish` works now.** In 1.x it did nothing.
+- **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce its first field, or nothing if its name didn't match that field.
+- **Convex's `by_id` and `by_creation_time` indexes are rejected** in both.
+- **`queryExistingWithNullish` (a `uniqueRow` option) works now.** In 1.x it did nothing.
 - **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
-- **`patch()` with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document.
+- **`patch()` with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document. Direct `verify.uniqueRow` / `verify.uniqueColumn` calls check the id too.
 
 Before upgrading, check for existing duplicates on every unique field. The upgrade guide has a query that finds them.
 
@@ -430,12 +432,12 @@ type ExtensionInput = {
 ### Example: Required Fields
 
 ```ts
-const requiredFields = createExtension<typeof schema>((input) => {
+const requiredFields = createExtension(schema, (input) => {
 	if (input.tableName !== "posts" || input.operation === "patch") {
 		return input.data;
 	}
 
-	for (const field of ["title", "content"]) {
+	for (const field of ["title", "content"] as const) {
 		if (!input.data[field]) {
 			throw new ConvexError({
 				code: "VALIDATION_ERROR",

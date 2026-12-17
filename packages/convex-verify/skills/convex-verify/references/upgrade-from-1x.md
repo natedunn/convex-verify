@@ -18,6 +18,8 @@ Then upgrade the package:
 npm install convex-verify@^2
 ```
 
+2.x needs `convex` 1.34.1 or later (1.0 accepted 1.31.3).
+
 ## 2. Rewrite the config
 
 **1.0 and 1.1 only: unwrap first.** Each wrapper's argument becomes the plain value:
@@ -73,6 +75,7 @@ The renames:
 - `context.ctx` → `input.ctx`
 - `context.patchId` → `input.patchId`
 - `context.tableName` → `input.tableName`
+- `context.operation`, `context.onFail`, `context.schema` → `input.operation`, `input.onFail`, `input.schema`
 - `context.config` → a constant in the closure
 - `data` → `input.data`
 
@@ -94,29 +97,35 @@ Go through each item and fix or confirm it.
 **Column rules**
 
 - [ ] **`patch()` throws on frozen columns instead of stripping them.** TypeScript only catches object literals. A variable or a spread that still carries the column compiles, then throws `COLUMN_RULE_ERROR`. In 1.x the same code silently dropped the column. Common case: `patch(ctx, "posts", id, args)`, where `args` came from the client. Find every `patch` and `dangerouslyPatch` call that forwards an object, and pick only the fields it should write.
-- [ ] **The same goes for `insert()` with managed columns.** Forwarding an object that carries a `managedByConfigOnly` column compiles, then throws.
+- [ ] **The same goes for `insert()` with managed columns.** Forwarding an object that carries a `managedByConfigOnly` column compiles, then throws. The exception is a value of `undefined`: on insert that counts as left out, so the config's value is written.
 - [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `dangerouslyPatch`, or stop doing it.
 - [ ] **A default now applies when the caller passes `undefined` explicitly**, as in `{ status: args.status }` with no `args.status`. 1.x kept the `undefined`, so the field stayed empty, or the schema validator refused the insert.
 
 **Uniqueness** (fixed in 2.x, and stricter as a result)
 
 - [ ] **`uniqueColumn` reads the checked field from the index definition.** 1.x stripped `by_` from the index name. An index whose name didn't match its field (`by_userEmail` on `email`) enforced nothing in 1.x, and enforces `email` in 2.x. Look for existing duplicates on those fields with the audit query in [existing-project.md](existing-project.md#uniquecolumn--uniquerow), and ask the user how to resolve them.
-- [ ] **`uniqueColumn` only accepts one-field indexes**, and `uniqueRow` only accepts indexes with two or more fields. A compound index in `uniqueColumn` enforced only its first field in 1.x. To keep that, add a one-field index for that field. To make the combination unique, move the index to `uniqueRow`.
-- [ ] **`queryExistingWithNullish` now works.** In 1.x it did nothing. If it's set, missing and `null` values now count as equal, so writes that passed before may be refused.
+- [ ] **`uniqueColumn` only accepts one-field indexes**, and `uniqueRow` only accepts indexes with two or more fields. In 1.x a compound index in `uniqueColumn` enforced its first field when the name matched that field (`by_orgId` on `["orgId", "name"]`), and nothing otherwise (`by_org_name`). To make that first field unique, add a one-field index for it. To make the combination unique, move the index to `uniqueRow`. Either way, look for existing duplicates first.
+- [ ] **Convex's `by_id` and `by_creation_time` indexes are rejected** in `uniqueRow` and `uniqueColumn`. Remove them: `_id` is already unique.
+- [ ] **`queryExistingWithNullish` (a `uniqueRow` option) now works.** In 1.x it did nothing. If it's set, missing and `null` values now count as equal, so writes that passed before may be refused.
 - [ ] **Rows that are already duplicates now raise a uniqueness error.** Patching an indexed field of such a row is refused until the duplicate is resolved.
 - [ ] **`uniqueColumn` insert no longer skips a conflict when custom `identifiers` match**, and `_id` is always one of the identifiers.
 
 **Patch ids**
 
-- [ ] **`patch(ctx, "users", postId, ...)` throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it silently patched the post.
+- [ ] **`patch(ctx, "users", postId, ...)` throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it silently patched the post. Direct `verify.uniqueRow` / `verify.uniqueColumn` patch calls check the id too.
+
+**Fewer refusals** (no action needed, but tests that expected the old errors will fail)
+
+- [ ] A `uniqueRow` patch that doesn't touch any field of the index skips the check.
+- [ ] A `uniqueRow` patch that unsets an optional index field no longer throws "Incomplete data".
 
 ## 5. Verify
 
 ```bash
-rg -n "defaultValues|protectedColumns|stripProtectedPatchColumns|createValidatePlugin|ValidatePlugin|Config\(schema|plugins:|editableColumn|requiredColumn|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|convex-verify/(plugins|transforms|configs)" convex/ src/
 ```
 
-That should return nothing. Then:
+That should return nothing. It covers the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
 
 - [ ] The typecheck passes with no casts added to the helpers' arguments.
 - [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).
