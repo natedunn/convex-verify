@@ -28,6 +28,8 @@ export default defineSchema({
 		content: v.optional(v.string()),
 		status: v.optional(v.string()),
 		views: v.optional(v.number()),
+		orgId: v.optional(v.string()),
+		updatedAt: v.optional(v.number()),
 	})
 		.index("by_slug", ["slug"])
 		.index("by_author_slug", ["authorId", "slug"]),

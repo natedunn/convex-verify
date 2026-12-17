@@ -2,19 +2,37 @@ import { describe, expect, it } from 'vitest';
 import { GenericId } from 'convex/values';
 
 import schema from '../__tests__/schema';
-import { MutationCtxForSchema } from './types';
+import { ColumnValueCtx, DataModelForSchema, MutationCtxForSchema } from './types';
 import { verifyConfig } from './verifyConfig';
+
+// A value function written on its own, as the README shows it.
+async function signedInUserId(ctx: ColumnValueCtx) {
+	const identity = await ctx.auth.getUserIdentity();
+	return identity?.subject ?? 'system';
+}
+
+// And one that reads the database with the app's own types.
+async function postCount(ctx: ColumnValueCtx<DataModelForSchema<typeof schema>>) {
+	return (await ctx.db.query('posts').collect()).length;
+}
 
 function assertInlineVerifyConfigTypes(
 	ctx: MutationCtxForSchema<typeof schema>,
 	postId: GenericId<'posts'>,
 ) {
 	const full = verifyConfig(schema, {
-		defaultValues: {
-			posts: { status: 'draft', views: 0 },
-		},
-		protectedColumns: {
-			posts: ['authorId'],
+		columns: {
+			posts: {
+				status: { value: 'draft' },
+				views: { value: 0 },
+				orgId: { frozen: true },
+				authorId: {
+					value: async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? 'system',
+					managedByConfigOnly: true,
+					frozen: true,
+				},
+				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+			},
 		},
 		uniqueRow: {
 			posts: ['by_author_slug'],
@@ -24,22 +42,46 @@ function assertInlineVerifyConfigTypes(
 		},
 	});
 
+	// Columns with a value are optional; managed columns are left out.
 	void full.insert(ctx, 'posts', {
 		title: 'hello',
 		slug: 'hello',
+	});
+
+	void full.insert(ctx, 'posts', {
+		title: 'hello',
+		slug: 'hello',
+		// @ts-expect-error managedByConfigOnly columns can't be passed to insert
 		authorId: 'author-1',
 	});
 
 	void full.patch(ctx, 'posts', postId, {
-		// @ts-expect-error protected columns are removed from patch input
-		authorId: 'author-2',
+		// @ts-expect-error frozen columns can't be passed to patch
+		orgId: 'org-2',
+	});
+
+	void full.patch(ctx, 'posts', postId, {
+		// @ts-expect-error managedByConfigOnly columns can't be passed to patch
+		updatedAt: 1,
+	});
+
+	void full.patch(ctx, 'posts', postId, { title: 'renamed', status: 'published' });
+
+	// The escape hatches take every column.
+	void full.dangerouslyInsert(ctx, 'posts', {
+		title: 'hello',
+		slug: 'hello',
+		authorId: 'imported',
+		updatedAt: 1,
 	});
 
 	void full.dangerouslyPatch(ctx, 'posts', postId, {
-		authorId: 'author-2',
+		orgId: 'org-2',
+		authorId: 'fixed',
+		updatedAt: 1,
 	});
 
-	void full.verify.defaultValues({
+	void full.verify.columns({
 		ctx,
 		tableName: 'posts',
 		operation: 'insert',
@@ -47,29 +89,24 @@ function assertInlineVerifyConfigTypes(
 		data: {
 			title: 'hello',
 			slug: 'hello',
-			authorId: 'author-1',
 		},
 	});
 
-	void full.verify.defaultValues('posts', {
+	void full.verify.columns('posts', {
 		title: 'hello',
 		slug: 'hello',
-		authorId: 'author-1',
 	});
 
-	void full.verify.protectedColumns({
+	void full.verify.columns({
 		ctx,
 		tableName: 'posts',
 		operation: 'patch',
 		patchId: postId,
 		schema,
 		data: {
-			authorId: 'author-2',
+			// @ts-expect-error frozen columns can't be passed to patch
+			orgId: 'org-2',
 		},
-	});
-
-	void full.verify.protectedColumns('posts', {
-		authorId: 'author-2',
 	});
 
 	void full.verify.uniqueRow({
@@ -123,40 +160,71 @@ function assertInlineVerifyConfigTypes(
 	void full.config.uniqueRow.verify;
 
 	void verifyConfig(schema, {
-		// @ts-expect-error invalid table name
-		defaultValues: {
-			nope: { status: 'draft' },
-		},
-	});
-
-	void verifyConfig(schema, {
-		// @ts-expect-error invalid table name in function return
-		defaultValues: () => ({
-			nope: { status: 'draft' },
-		}),
-	});
-
-	void verifyConfig(schema, {
-		// @ts-expect-error invalid default column
-		defaultValues: {
+		columns: {
 			posts: {
-				nope: 'draft',
+				authorId: { value: signedInUserId, managedByConfigOnly: true },
+				views: { value: postCount },
 			},
 		},
 	});
 
-	void full.verify.defaultValues('posts', {
-		// @ts-expect-error invalid insert field for posts
-		email: 'alice@example.com',
+	void verifyConfig(schema, {
+		columns: {
+			posts: {
+				// @ts-expect-error a value function's return type must match the column's type
+				authorId: { value: postCount },
+			},
+		},
 	});
 
 	void verifyConfig(schema, {
-		protectedColumns: {
-			posts: [
-				// @ts-expect-error invalid protected column
-				'nope',
-			],
+		columns: {
+			// @ts-expect-error invalid table name
+			nope: { status: { value: 'draft' } },
 		},
+	});
+
+	void verifyConfig(schema, {
+		columns: {
+			posts: {
+				// @ts-expect-error invalid column
+				nope: { value: 'draft' },
+			},
+		},
+	});
+
+	void verifyConfig(schema, {
+		columns: {
+			posts: {
+				// @ts-expect-error a value must match the column's type
+				views: { value: 'zero' },
+			},
+		},
+	});
+
+	void verifyConfig(schema, {
+		columns: {
+			posts: {
+				// @ts-expect-error a value function must return the column's type
+				views: { value: () => 'zero' },
+			},
+		},
+	});
+
+	void verifyConfig(schema, {
+		columns: {
+			posts: {
+				// @ts-expect-error managedByConfigOnly needs a value
+				updatedAt: { managedByConfigOnly: true },
+			},
+		},
+	});
+
+	void full.verify.columns('posts', {
+		title: 'hello',
+		slug: 'hello',
+		// @ts-expect-error invalid insert field for posts
+		email: 'alice@example.com',
 	});
 
 	void verifyConfig(schema, {
@@ -201,11 +269,6 @@ function assertInlineVerifyConfigTypes(
 		email: 'alice@example.com',
 	});
 
-	void full.verify.protectedColumns('posts', {
-		// @ts-expect-error wrong patch field for posts
-		email: 'alice@example.com',
-	});
-
 	const uniquenessOnly = verifyConfig(schema, {
 		uniqueRow: {
 			posts: ['by_author_slug'],
@@ -224,8 +287,8 @@ function assertInlineVerifyConfigTypes(
 		},
 	});
 
-	// @ts-expect-error defaultValues was not configured
-	void uniquenessOnly.verify.defaultValues;
+	// @ts-expect-error columns was not configured
+	void uniquenessOnly.verify.columns;
 
 	// Convex's built-in system indexes cannot back a uniqueness rule.
 	void verifyConfig(schema, {
@@ -268,8 +331,8 @@ function assertInlineVerifyConfigTypes(
 		uniqueRow: { teams: ['by_org_code'] },
 	});
 
-	// @ts-expect-error defaultValues was not configured
-	void uniquenessOnly.config.defaultValues;
+	// @ts-expect-error columns was not configured
+	void uniquenessOnly.config.columns;
 }
 
 void assertInlineVerifyConfigTypes;

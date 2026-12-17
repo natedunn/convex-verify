@@ -5,8 +5,7 @@ Drop in and composable utilities for validating, transforming, and protecting wr
 ## Features
 
 - **Type-safe insert/patch** - Full TypeScript inference for your schema
-- **Default values** - Make fields optional in `insert()` with automatic defaults
-- **Protected columns** - Prevent accidental updates to critical fields in `patch()`
+- **Column rules** - Give columns a value, let only the config write them, or freeze them after insert
 - **Unique constraints** - Enforce unique rows and columns using your indexes
 - **Extensible** - Create your own validation and mutation extensions
 
@@ -25,27 +24,38 @@ bun add convex-verify
 ## Quick Start
 
 ```ts
-import { verifyConfig } from "convex-verify";
+import { verifyConfig, type ColumnValueCtx } from "convex-verify";
+import { ConvexError } from "convex/values";
 
 import schema from "./schema";
 
-export const { insert, patch, dangerouslyPatch, verify, config } = verifyConfig(schema, {
-	defaultValues: {
-		posts: { status: "draft", views: 0 },
-	},
+export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = verifyConfig(
+	schema,
+	{
+		columns: {
+			posts: {
+				status: { value: "draft" },
+				views: { value: 0 },
+				authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
+				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+			},
+		},
 
-	protectedColumns: {
-		posts: ["authorId"],
-	},
+		uniqueRow: {
+			posts: ["by_author_slug"],
+		},
 
-	uniqueRow: {
-		posts: ["by_author_slug"],
+		uniqueColumn: {
+			users: ["by_email", "by_username"],
+		},
 	},
+);
 
-	uniqueColumn: {
-		users: ["by_email", "by_username"],
-	},
-});
+async function signedInUserId(ctx: ColumnValueCtx) {
+	const identity = await ctx.auth.getUserIdentity();
+	if (!identity) throw new ConvexError("Not signed in");
+	return identity.subject;
+}
 ```
 
 Use the returned helpers in mutations:
@@ -56,11 +66,11 @@ import { insert, patch } from "./verify";
 export const createPost = mutation({
 	args: { title: v.string(), content: v.string() },
 	handler: async (ctx, args) => {
-		// status and views are optional since defaults have been set
+		// status and views have a value, so they're optional.
+		// authorId and updatedAt are written by the config: you can't pass them.
 		return await insert(ctx, "posts", {
 			title: args.title,
 			content: args.content,
-			authorId: ctx.auth.userId,
 		});
 	},
 });
@@ -68,10 +78,10 @@ export const createPost = mutation({
 export const updatePost = mutation({
 	args: { id: v.id("posts"), title: v.string() },
 	handler: async (ctx, args) => {
-		// authorId is protected - TypeScript won't allow it here
+		// updatedAt is written again automatically.
 		await patch(ctx, "posts", args.id, {
 			title: args.title,
-			// authorId: "someone_else", // TypeScript error!
+			// authorId: "someone_else", // TypeScript error, and a runtime error from untyped code
 		});
 	},
 });
@@ -98,12 +108,9 @@ config.uniqueRow.posts; // typed configured options
 Main configuration function. It accepts inline schema-aware config and returns typed mutation helpers plus a direct `verify` registry.
 
 ```ts
-const { insert, patch, dangerouslyPatch, verify, config } = verifyConfig(schema, {
-  defaultValues?: {
-    posts?: { status?: "draft"; views?: number };
-  } | (() => { ... } | Promise<{ ... }>),
-  protectedColumns?: {
-    posts?: ["authorId"];
+const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = verifyConfig(schema, {
+  columns?: {
+    posts?: { status?: { value: "draft" }; authorId?: { frozen: true } };
   },
   uniqueRow?: {
     posts?: ["by_author_slug"];
@@ -117,116 +124,99 @@ const { insert, patch, dangerouslyPatch, verify, config } = verifyConfig(schema,
 
 #### Returns
 
-| Function/Value     | Description                                                                         |
-| ------------------ | ----------------------------------------------------------------------------------- |
-| `insert`           | Insert with default values applied and extensions run                               |
-| `patch`            | Patch with protected columns removed and extensions run                             |
-| `dangerouslyPatch` | Patch with full access to all columns (bypasses protected columns type restriction) |
-| `verify`           | Built-in verifier functions for configured features only                            |
-| `config`           | Passive typed snapshot of the built-in config that was passed in                    |
+| Function/Value      | Description                                                                       |
+| ------------------- | --------------------------------------------------------------------------------- |
+| `insert`            | Insert with column rules applied, then extensions and uniqueness checks           |
+| `patch`             | Patch with column rules applied, then extensions and uniqueness checks            |
+| `dangerouslyInsert` | Insert exactly what you pass, including `managedByConfigOnly` columns             |
+| `dangerouslyPatch`  | Patch exactly what you pass, including `frozen` and `managedByConfigOnly` columns |
+| `verify`            | Built-in verifier functions for configured features only                          |
+| `config`            | Passive typed snapshot of the built-in config that was passed in                  |
 
 ---
 
-## `defaultValues`
+## `columns`
 
-Makes specified fields optional in `insert()` by providing default values. The types update automatically.
-
-### Static Values
+Rules for single columns, typed from your schema. Each column gets one way to give it a value, plus two yes/no flags:
 
 ```ts
-const { insert } = verifyConfig(schema, {
-	defaultValues: {
-	posts: { status: "draft", views: 0 },
-	comments: { likes: 0 },
+const { insert, patch } = verifyConfig(schema, {
+	columns: {
+		posts: {
+			status: { value: "draft" },
+			visibility: { value: "private", frozen: true },
+			orgId: { frozen: true },
+			authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
+			updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+		},
 	},
 });
 ```
 
-### Dynamic Values
+| Rule                        | What it does                                                                                                     |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `value`                     | The column's value, static or a function. On insert it's used when the caller leaves the column out.             |
+| `managedByConfigOnly: true` | The caller can never pass the column. Its `value` is written on insert and again on every patch.                 |
+| `frozen: true`              | Nobody can change the column after insert. It always wins, so `managedByConfigOnly` + `frozen` is written once. |
 
-Use a function when values should be generated fresh on each insert:
+What each write does:
 
-```ts
-const { insert } = verifyConfig(schema, {
-	defaultValues: () => ({
-		posts: {
-			status: "draft",
-			slug: generateRandomSlug(),
-			createdAt: Date.now(),
-		},
-	}),
-});
-```
+- **`insert`** fills every column with a `value` that the caller left out (or passed as `undefined`, like a JavaScript default parameter). `managedByConfigOnly` columns always get their value.
+- **`patch`** never fills plain values: values fill documents, not changes. It writes `managedByConfigOnly` columns again, unless they're `frozen`.
+- **Passing a column a rule blocks** is a TypeScript error, and a `ConvexError` with code `COLUMN_RULE_ERROR` from untyped code. Nothing is stripped silently. The error names the rule and the escape hatch, e.g. `"orgId" is frozen: it can't change after insert. Use dangerouslyPatch() to change it.` On a patch, passing a frozen column as `undefined` counts as a change too, since it would remove the field.
 
-A default applies when a field is missing or explicitly `undefined`, like a JavaScript default parameter. So `{ status: args.status }` keeps the default when `args.status` wasn't passed.
+### Value functions
 
-### Async Values
+A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`). It can't write anything: what it returns is the value for its own column.
 
 ```ts
-const { insert } = verifyConfig(schema, {
-	defaultValues: async () => ({
-		posts: {
-			category: await fetchDefaultCategory(),
-		},
-	}),
-});
+import type { ColumnValueCtx } from "convex-verify";
+
+async function signedInUserId(ctx: ColumnValueCtx) {
+	const identity = await ctx.auth.getUserIdentity();
+	if (!identity) throw new ConvexError("Not signed in");
+	return identity.subject;
+}
 ```
+
+A plain `value` function only runs when the caller left the column out, so its reads only happen when needed.
+
+### Types
+
+- `managedByConfigOnly` columns are removed from the `insert()` and `patch()` input types.
+- `frozen` columns are removed from the `patch()` input type.
+- Columns with a `value` are optional in `insert()`.
+- Each `value` is checked against the column's type, and `managedByConfigOnly` without a `value` is a type error (nothing could ever write the column).
+
+### Escape hatches: `dangerouslyInsert()` and `dangerouslyPatch()`
+
+They write exactly what you pass, lifting both `managedByConfigOnly` and `frozen`. Nothing else is lifted: extensions and uniqueness checks still run, and a column you leave out still gets its value.
+
+```ts
+// Import a post and keep its original author and timestamp.
+await dangerouslyInsert(ctx, "posts", { ...imported, authorId: imported.authorId, updatedAt: imported.updatedAt });
+
+// Move a post to another org on purpose.
+await dangerouslyPatch(ctx, "posts", id, { orgId: newOrgId });
+```
+
+Use them for rare, deliberate exceptions: seeding, imports, migrations, admin fixes. A product feature that routinely changes a frozen column is a sign the column shouldn't be frozen.
+
+Both patch methods check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)`.
 
 ### Direct Verifier Calls
 
-```ts
-const { verify } = verifyConfig(schema, {
-	defaultValues: {
-		users: { status: "pending" },
-	},
-});
+`verify.columns` applies the rules and returns the data without writing it:
 
-const user = await verify.defaultValues("users", {
-	email: "alice@example.com",
-	username: "alice",
-});
+```ts
+const draft = await verify.columns({ ctx, tableName: "posts", operation: "insert", schema, data });
 ```
+
+The short form `verify.columns("posts", data)` is an insert without `ctx`, so it only works when the values it needs are static.
 
 ---
 
-## `protectedColumns`
-
-Removes specified columns from the `patch()` input type, preventing accidental updates to critical fields like `authorId` or `createdAt`.
-
-### Usage
-
-```ts
-const { patch, dangerouslyPatch } = verifyConfig(schema, {
-	protectedColumns: {
-		posts: ["authorId", "createdAt"],
-		comments: ["postId", "authorId"],
-	},
-});
-```
-
-### Bypassing Protection
-
-Use `dangerouslyPatch()` when you legitimately need to update protected columns:
-
-```ts
-// Regular patch - authorId not allowed
-await patch(ctx, "posts", id, {
-	authorId: newAuthorId, // TypeScript error!
-	title: "New Title", // OK
-});
-
-// Dangerous patch - full access
-await dangerouslyPatch(ctx, "posts", id, {
-	authorId: newAuthorId, // OK (bypasses type restriction)
-	title: "New Title",
-});
-```
-
-**Note:** `dangerouslyPatch()` still runs validation extensions - only the type restriction is bypassed.
-
-Both `patch()` and `dangerouslyPatch()` check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)`.
-
----
+## `uniqueRow`---
 
 ## `uniqueRow`
 
@@ -338,15 +328,27 @@ await verify.uniqueColumn(ctx, "users", userId, {
 
 Direct uniqueness verifier calls may use partial data. Only configured unique fields present in the payload are checked.
 
-### Breaking Change
+---
 
-Version `2.0.0` removes the old helper-wrapper API:
+## Upgrading from 1.x
 
-- `defaultValuesConfig`
-- `protectedColumnsConfig`
-- `uniqueRowConfig`
-- `uniqueColumnConfig`
+`columns` replaces `defaultValues` and `protectedColumns`:
 
+| 1.x                                                           | 2.x                                                                                |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `defaultValues: { posts: { status: "draft" } }`               | `columns: { posts: { status: { value: "draft" } } }`                               |
+| `defaultValues: () => ({ posts: { createdAt: Date.now() } })` | `columns: { posts: { createdAt: { value: () => Date.now() } } }`                   |
+| `protectedColumns: { posts: ["authorId"] }`                   | `columns: { posts: { authorId: { frozen: true } } }`                               |
+| `verify.defaultValues("posts", data)`                         | `verify.columns("posts", data)` (static values) or `verify.columns({ ctx, ... })` |
+| `verify.protectedColumns(...)`                                | Removed: `patch()` refuses frozen columns itself                                   |
+
+Behaviour changes to check:
+
+- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `editableColumn` is gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`.
+- **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
+- **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.
+
+Version `2.0.0` also removes the old helper-wrapper API: `defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig` and `uniqueColumnConfig`.
 
 ---
 
@@ -365,22 +367,22 @@ Custom extensions let you add your own validation and transformation logic that 
 
 ### Limitations
 
-- Extensions run **after** type-affecting configs (like `defaultValues`) have been applied
+- Extensions run **after** the column rules have been applied
 - Extensions **cannot modify types** - they can change runtime data, but not the TypeScript types
 - Extensions may **return modified data** - use this to sanitize, normalize, or enrich payloads
 - Custom extensions from `extensions: []` run **before** built-in `uniqueRow` / `uniqueColumn` configs
-- `patch()` still strips protected columns at runtime; use `dangerouslyPatch()` if an extension must change them
+- Extensions may write `managedByConfigOnly` columns (they're part of the config), but not `frozen` ones during a `patch()`: that's a `COLUMN_RULE_ERROR`. Use `dangerouslyPatch()` for that
 - Extension errors should use `ConvexError` for proper error handling on the client
 
 ### Execution Order
 
 Custom extensions always run before built-in uniqueness checks.
 
-- `insert()`: `defaultValues` → custom `extensions` → `uniqueRow` → `uniqueColumn`
-- `patch()`: protected-column strip → custom `extensions` → `uniqueRow` → `uniqueColumn` → protected-column strip again
-- `dangerouslyPatch()`: custom `extensions` → `uniqueRow` → `uniqueColumn`
+- `insert()`: column rules → custom `extensions` → `uniqueRow` → `uniqueColumn`
+- `patch()`: column rules → custom `extensions` → frozen check → `uniqueRow` → `uniqueColumn`
+- `dangerouslyInsert()` / `dangerouslyPatch()`: the same, with `managedByConfigOnly` and `frozen` lifted
 
-`defaultValues` and protected-column stripping are preprocessing steps, not entries in the custom `extensions` array.
+Column rules are a preprocessing step, not an entry in the custom `extensions` array.
 
 ### Creating an Extension
 
@@ -507,6 +509,7 @@ await insert(ctx, "posts", data, {
 
 Built-in validation extensions throw `ConvexError` with these codes:
 
+- `COLUMN_RULE_ERROR` - A column rule refused the write (`data.column` names the column)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected
 - `ID_TABLE_MISMATCH_ERROR` - A patch was given an id from a different table
@@ -517,8 +520,8 @@ Built-in validation extensions throw `ConvexError` with these codes:
 
 This library provides full type inference:
 
-- `insert()` types reflect optional fields from `defaultValues`
-- `patch()` types exclude protected columns
+- `insert()` types make columns with a `value` optional and leave out `managedByConfigOnly` columns
+- `patch()` types leave out `frozen` and `managedByConfigOnly` columns
 - All configs are type-checked against your schema
 - Index names are validated against your schema's indexes
 

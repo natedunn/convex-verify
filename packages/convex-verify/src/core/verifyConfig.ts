@@ -4,28 +4,26 @@ import {
 	GenericSchema,
 	SchemaDefinition,
 	TableNamesInDataModel,
-	WithoutSystemFields,
 } from 'convex/server';
 import { GenericId } from 'convex/values';
 
 import {
+	applyColumnRules,
 	assertIdInTable,
-	buildDefaultValuesVerifier,
-	buildProtectedColumnsVerifier,
+	assertNoFrozenColumns,
+	buildColumnsVerifier,
 	buildUniqueColumnVerifier,
 	buildUniqueRowVerifier,
-	stripProtectedPatchColumns,
 } from './builtins';
 import { runExtensions } from './plugin';
 import {
 	ConfigRegistry,
-	HasKey,
-	MakeOptional,
+	DangerousInsertInput,
+	DangerousPatchInput,
+	InsertInput,
 	MutationCtxForSchema,
 	OnFailCallback,
-	OptionalKeysForTable,
-	ProtectedKeysForTable,
-	ValidateDefaultValuesInput,
+	PatchInput,
 	ValidateVerifyConfig,
 	VerifyConfigInput,
 	VerifyRegistry,
@@ -37,34 +35,24 @@ export const verifyConfig = <
 	const VC extends VerifyConfigInput<SD> & {
 		extensions?: unknown;
 	},
-	const DV = never,
 >(
 	_schema: SD,
-	configs: (Omit<VerifyConfigInput<SD>, 'defaultValues'> & {
-		defaultValues?: ValidateDefaultValuesInput<SD, DV>;
-	}) &
-		ValidateVerifyConfig<SD, VC> &
-		VC,
+	configs: VerifyConfigInput<SD> & ValidateVerifyConfig<SD, VC> & VC,
 ) => {
 	type DataModel = DataModelFromSchemaDefinition<SD>;
-	type VCForTypes = Omit<VC, 'defaultValues'> &
-		([DV] extends [never] ? {} : { defaultValues: ValidateDefaultValuesInput<SD, DV> });
+	type Doc<TN extends TableNamesInDataModel<DataModel>> = DocumentByName<DataModel, TN>;
+	type Options<TN extends TableNamesInDataModel<DataModel>> = {
+		onFail?: OnFailCallback<Doc<TN>>;
+	};
+
+	const columnsConfig = (configs.columns ?? {}) as Record<string, Record<string, any>>;
 
 	const builtins = {
-		...(configs.defaultValues
+		...(configs.columns
 			? {
-					defaultValues: buildDefaultValuesVerifier<
-						SD,
-						NonNullable<typeof configs.defaultValues>
-					>(configs.defaultValues),
-				}
-			: {}),
-		...(configs.protectedColumns
-			? {
-					protectedColumns: buildProtectedColumnsVerifier<
-						SD,
-						NonNullable<typeof configs.protectedColumns>
-					>(configs.protectedColumns),
+					columns: buildColumnsVerifier<SD, NonNullable<typeof configs.columns>, VC>(
+						configs.columns,
+					),
 				}
 			: {}),
 		...(configs.uniqueRow
@@ -86,235 +74,153 @@ export const verifyConfig = <
 	};
 
 	const verify = {
-		...(builtins.defaultValues ? { defaultValues: builtins.defaultValues.verify } : {}),
-		...(builtins.protectedColumns ? { protectedColumns: builtins.protectedColumns.verify } : {}),
+		...(builtins.columns ? { columns: builtins.columns.verify } : {}),
 		...(builtins.uniqueRow ? { uniqueRow: builtins.uniqueRow.verify } : {}),
 		...(builtins.uniqueColumn ? { uniqueColumn: builtins.uniqueColumn.verify } : {}),
-	} as VerifyRegistry<SD, VCForTypes>;
+	} as VerifyRegistry<SD, VC>;
 
 	const config = {
-		...(configs.defaultValues ? { defaultValues: configs.defaultValues } : {}),
-		...(configs.protectedColumns ? { protectedColumns: configs.protectedColumns } : {}),
+		...(configs.columns ? { columns: configs.columns } : {}),
 		...(configs.uniqueRow ? { uniqueRow: configs.uniqueRow } : {}),
 		...(configs.uniqueColumn ? { uniqueColumn: configs.uniqueColumn } : {}),
-	} as ConfigRegistry<VCForTypes>;
+	} as ConfigRegistry<VC>;
 
 	const customExtensions = (configs.extensions ?? []) as readonly any[];
 
-	const insert = async <
-		const TN extends TableNamesInDataModel<DataModel>,
-		const D extends DocumentByName<DataModel, TN>,
-	>(
+	/**
+	 * Everything after the column rules, the same for every write: custom
+	 * extensions, then the uniqueness checks. They run for the `dangerously*`
+	 * methods too: they protect the data, not the caller boundary.
+	 */
+	const runChecks = async (
 		ctx: MutationCtxForSchema<SD>,
-		tableName: TN,
-		data: HasKey<VCForTypes, 'defaultValues'> extends true
-			? MakeOptional<
-					WithoutSystemFields<D>,
-					OptionalKeysForTable<VCForTypes, TN> & keyof WithoutSystemFields<D>
-				>
-			: WithoutSystemFields<D>,
-		options?: {
-			onFail?: OnFailCallback<D>;
-		},
-	): Promise<GenericId<TN>> => {
-		let verifiedData = data as WithoutSystemFields<DocumentByName<DataModel, TN>>;
+		tableName: string,
+		patchId: string | undefined,
+		data: Record<string, unknown>,
+		onFail: OnFailCallback<any> | undefined,
+		dangerously: boolean,
+	) => {
+		const base =
+			patchId === undefined
+				? { ctx, tableName, operation: 'insert' as const, onFail, schema: _schema }
+				: { ctx, tableName, operation: 'patch' as const, patchId, onFail, schema: _schema };
 
-		if (builtins.defaultValues) {
-			verifiedData = await builtins.defaultValues.verify({
-				ctx,
-				tableName,
-				operation: 'insert',
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData as any,
-			});
-		}
+		let verifiedData = data;
 
 		if (customExtensions.length > 0) {
 			verifiedData = (await runExtensions(customExtensions, {
-				ctx,
-				tableName,
-				operation: 'insert',
-				onFail: options?.onFail,
-				schema: _schema,
+				...base,
 				data: verifiedData,
 			})) as typeof verifiedData;
 		}
 
+		if (patchId !== undefined && !dangerously) {
+			assertNoFrozenColumns(columnsConfig, tableName, verifiedData);
+		}
+
 		if (builtins.uniqueRow) {
-			verifiedData = await builtins.uniqueRow.verify({
-				ctx,
-				tableName,
-				operation: 'insert',
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
+			verifiedData = await builtins.uniqueRow.verify({ ...base, data: verifiedData } as any);
 		}
 
 		if (builtins.uniqueColumn) {
-			verifiedData = await builtins.uniqueColumn.verify({
-				ctx,
-				tableName,
-				operation: 'insert',
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
+			verifiedData = await builtins.uniqueColumn.verify({ ...base, data: verifiedData } as any);
 		}
 
-		return await ctx.db.insert(tableName, verifiedData);
+		return verifiedData;
 	};
 
-	const patch = async <
-		const TN extends TableNamesInDataModel<DataModel>,
-		const D extends DocumentByName<DataModel, TN>,
-	>(
+	const writeInsert = async (
+		ctx: MutationCtxForSchema<SD>,
+		tableName: string,
+		data: Record<string, unknown>,
+		onFail: OnFailCallback<any> | undefined,
+		dangerously: boolean,
+	) => {
+		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
+			operation: 'insert',
+			dangerously,
+		});
+		const verifiedData = await runChecks(ctx, tableName, undefined, withColumns, onFail, dangerously);
+		return await ctx.db.insert(tableName as any, verifiedData as any);
+	};
+
+	const writePatch = async (
+		ctx: MutationCtxForSchema<SD>,
+		tableName: string,
+		id: string,
+		data: Record<string, unknown>,
+		onFail: OnFailCallback<any> | undefined,
+		dangerously: boolean,
+	) => {
+		assertIdInTable(ctx, tableName, id);
+		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
+			operation: 'patch',
+			dangerously,
+		});
+		const verifiedData = await runChecks(ctx, tableName, id, withColumns, onFail, dangerously);
+		await ctx.db.patch(tableName as any, id as any, verifiedData as any);
+	};
+
+	/**
+	 * Inserts a document. Columns with a `value` are optional; `managedByConfigOnly`
+	 * columns can't be passed (use `dangerouslyInsert()` to set one).
+	 */
+	const insert = async <const TN extends TableNamesInDataModel<DataModel>>(
+		ctx: MutationCtxForSchema<SD>,
+		tableName: TN,
+		data: InsertInput<SD, VC, TN>,
+		options?: Options<TN>,
+	): Promise<GenericId<TN>> =>
+		(await writeInsert(ctx, tableName, data as any, options?.onFail, false)) as GenericId<TN>;
+
+	/**
+	 * Patches a document. `frozen` and `managedByConfigOnly` columns can't be
+	 * passed (use `dangerouslyPatch()` to change one); `managedByConfigOnly`
+	 * columns that aren't frozen are written again from their `value`.
+	 */
+	const patch = async <const TN extends TableNamesInDataModel<DataModel>>(
 		ctx: MutationCtxForSchema<SD>,
 		tableName: TN,
 		id: GenericId<TN>,
-		data: HasKey<VCForTypes, 'protectedColumns'> extends true
-			? Omit<
-					Partial<WithoutSystemFields<D>>,
-					ProtectedKeysForTable<VCForTypes, TN> & keyof WithoutSystemFields<D>
-				>
-			: Partial<WithoutSystemFields<D>>,
-		options?: {
-			onFail?: OnFailCallback<D>;
-		},
+		data: PatchInput<SD, VC, TN>,
+		options?: Options<TN>,
 	): Promise<void> => {
-		assertIdInTable(ctx, tableName, id);
-
-		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
-		const removedProtectedColumns = new Set<string>();
-
-		const stripProtectedColumns = () => {
-			if (!builtins.protectedColumns) {
-				return;
-			}
-
-			const filtered = stripProtectedPatchColumns(
-				builtins.protectedColumns.config,
-				tableName as string,
-				verifiedData,
-			);
-
-			for (const column of filtered.removedColumns) {
-				removedProtectedColumns.add(column);
-			}
-
-			verifiedData = filtered.filteredData;
-		};
-
-		stripProtectedColumns();
-
-		if (customExtensions.length > 0) {
-			verifiedData = (await runExtensions(customExtensions, {
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			})) as typeof verifiedData;
-		}
-
-		if (builtins.uniqueRow) {
-			verifiedData = await builtins.uniqueRow.verify({
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
-		}
-
-		if (builtins.uniqueColumn) {
-			verifiedData = await builtins.uniqueColumn.verify({
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
-		}
-
-		stripProtectedColumns();
-		if (removedProtectedColumns.size > 0) {
-			options?.onFail?.({
-				editableColumn: {
-					removedColumns: [...removedProtectedColumns],
-					filteredData: verifiedData,
-				},
-			});
-		}
-
-		await ctx.db.patch(tableName, id, verifiedData);
+		await writePatch(ctx, tableName, id, data as any, options?.onFail, false);
 	};
 
-	const dangerouslyPatch = async <
-		const TN extends TableNamesInDataModel<DataModel>,
-		const D extends DocumentByName<DataModel, TN>,
-	>(
+	/**
+	 * Inserts exactly what you pass, including `managedByConfigOnly` columns: for
+	 * seeding, imports and admin tools. A column you leave out still gets its
+	 * `value`. Extensions and uniqueness checks still run.
+	 */
+	const dangerouslyInsert = async <const TN extends TableNamesInDataModel<DataModel>>(
+		ctx: MutationCtxForSchema<SD>,
+		tableName: TN,
+		data: DangerousInsertInput<SD, VC, TN>,
+		options?: Options<TN>,
+	): Promise<GenericId<TN>> =>
+		(await writeInsert(ctx, tableName, data as any, options?.onFail, true)) as GenericId<TN>;
+
+	/**
+	 * Patches exactly what you pass, including `frozen` and `managedByConfigOnly`
+	 * columns: for rare, deliberate fixes. A `managedByConfigOnly` column you
+	 * leave out is still written from its `value`. Extensions and uniqueness
+	 * checks still run.
+	 */
+	const dangerouslyPatch = async <const TN extends TableNamesInDataModel<DataModel>>(
 		ctx: MutationCtxForSchema<SD>,
 		tableName: TN,
 		id: GenericId<TN>,
-		data: Partial<WithoutSystemFields<D>>,
-		options?: {
-			onFail?: OnFailCallback<D>;
-		},
+		data: DangerousPatchInput<SD, TN>,
+		options?: Options<TN>,
 	): Promise<void> => {
-		assertIdInTable(ctx, tableName, id);
-
-		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
-
-		if (customExtensions.length > 0) {
-			verifiedData = (await runExtensions(customExtensions, {
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			})) as typeof verifiedData;
-		}
-
-		if (builtins.uniqueRow) {
-			verifiedData = await builtins.uniqueRow.verify({
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
-		}
-
-		if (builtins.uniqueColumn) {
-			verifiedData = await builtins.uniqueColumn.verify({
-				ctx,
-				tableName,
-				operation: 'patch',
-				patchId: id,
-				onFail: options?.onFail,
-				schema: _schema,
-				data: verifiedData,
-			});
-		}
-
-		await ctx.db.patch(tableName, id, verifiedData);
+		await writePatch(ctx, tableName, id, data as any, options?.onFail, true);
 	};
 
 	return {
 		insert,
 		patch,
+		dangerouslyInsert,
 		dangerouslyPatch,
 		verify,
 		config,

@@ -1,6 +1,5 @@
 // Main verifyConfig function
 export { verifyConfig } from './verifyConfig';
-export { stripProtectedPatchColumns } from './builtins';
 
 // Extension system
 import {
@@ -35,9 +34,10 @@ export type {
 	DMGeneric,
 	DataModelForSchema,
 	MutationCtxForSchema,
-	DefaultValuesConfigData,
-	DefaultValuesConfigInput,
-	ProtectedColumnsConfigData,
+	ColumnValueCtx,
+	ColumnValue,
+	ColumnRule,
+	ColumnsConfigData,
 	// Index-based config types
 	IndexConfigBaseOptions,
 	IndexConfigEntry,
@@ -57,15 +57,18 @@ export type {
 	// VerifyConfig types
 	VerifyConfigInput,
 	// Type extraction helpers
-	ExtractDefaultValuesConfig,
-	OptionalKeysForTable,
 	HasKey,
-	ExtractProtectedColumnsConfig,
-	ProtectedKeysForTable,
+	ColumnRulesForTable,
+	ValueKeysForTable,
+	ManagedKeysForTable,
+	FrozenKeysForTable,
+	InsertInput,
+	PatchInput,
+	DangerousInsertInput,
+	DangerousPatchInput,
 	VerifyInsertInput,
 	VerifyPatchInput,
-	DefaultValuesVerifyFn,
-	ProtectedColumnsVerifyFn,
+	ColumnsVerifyFn,
 	ExtensionStyleVerifyFn,
 	BuiltinConfigKey,
 	VerifyRegistry,

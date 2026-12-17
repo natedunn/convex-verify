@@ -1,5 +1,6 @@
 import { mutation, query } from "./_generated/server";
 import { v } from "convex/values";
+import schema from "./schema";
 import { dangerouslyPatch, insert, patch, verify } from "./verify";
 
 export const listDefaultProfiles = query({
@@ -23,8 +24,15 @@ export const previewDefaultProfile = mutation({
 	args: {
 		label: v.string(),
 	},
-	handler: async (_ctx, args) => {
-		return verify.defaultValues("defaultProfiles", args);
+	handler: async (ctx, args) => {
+		// Applies the column rules without writing anything.
+		return verify.columns({
+			ctx,
+			tableName: "defaultProfiles",
+			operation: "insert",
+			schema,
+			data: args,
+		});
 	},
 });
 
@@ -92,15 +100,18 @@ export const safePatchProtectedDoc = mutation({
 		body: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		const filtered = await verify.protectedColumns("protectedDocs", {
+		const current = await ctx.db.get("protectedDocs", args.id);
+		const sent = {
 			title: args.title,
 			body: args.body,
-			...(args.ownerId ? { ownerId: args.ownerId } : {}),
-		});
+			// Only a real change of ownerId is sent, so the frozen rule has something to refuse.
+			...(args.ownerId && args.ownerId !== current?.ownerId ? { ownerId: args.ownerId } : {}),
+		};
 
-		await patch(ctx, "protectedDocs", args.id, filtered);
+		// Throws COLUMN_RULE_ERROR when `sent` changes ownerId: it's frozen.
+		await patch(ctx, "protectedDocs", args.id, sent as { title: string; body?: string });
 		return {
-			filtered,
+			sent,
 			doc: await ctx.db.get("protectedDocs", args.id),
 		};
 	},

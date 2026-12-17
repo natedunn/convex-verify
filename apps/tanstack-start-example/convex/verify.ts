@@ -49,22 +49,23 @@ export const normalizeSlugs = createExtension(schema, (input) => {
 	return input.data;
 });
 
-export const { insert, patch, dangerouslyPatch, verify } = verifyConfig(
+export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify } = verifyConfig(
 	schema,
 	{
 		extensions: [normalizeEmail, normalizeSlugs],
-		defaultValues: () => ({
+		columns: {
 			users: {
-				createdAt: Date.now(),
-				status: "pending",
+				status: { value: "pending" },
+				// Set once, when the row is created: callers can't pass it or change it.
+				createdAt: { value: () => Date.now(), managedByConfigOnly: true, frozen: true },
 			},
 			defaultProfiles: {
-				createdAt: Date.now(),
-				status: "pending",
+				status: { value: "pending" },
+				createdAt: { value: () => Date.now(), managedByConfigOnly: true, frozen: true },
 			},
-		}),
-		protectedColumns: {
-			protectedDocs: ["ownerId"],
+			protectedDocs: {
+				ownerId: { frozen: true },
+			},
 		},
 		uniqueColumn: {
 			users: ["by_email"],

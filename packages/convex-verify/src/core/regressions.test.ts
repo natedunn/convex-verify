@@ -232,11 +232,11 @@ describe("uniqueRow", () => {
 	});
 });
 
-describe("defaultValues", () => {
-	it("applies a default when the caller passes undefined explicitly", async () => {
+describe("columns", () => {
+	it("uses a value when the caller passes undefined explicitly", async () => {
 		const t = convexTest(schema, modules);
 		const { insert } = verifyConfig(schema, {
-			defaultValues: { posts: { status: "draft" } },
+			columns: { posts: { status: { value: "draft" } } },
 		});
 
 		await t.run(async (ctx) => {
