@@ -330,7 +330,7 @@ The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages
 
 Behaviour changes to check:
 
-- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `onFail`'s `editableColumn` and `requiredColumn` are gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript only catches object literals: forwarding an `args` object that still carries the column compiles, then throws.
+- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `onFail`'s `editableColumn` and `requiredColumn` are gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript flags these calls, forwarded objects included.
 - **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
 - **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.

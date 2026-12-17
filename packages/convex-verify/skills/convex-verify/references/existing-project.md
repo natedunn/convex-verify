@@ -116,13 +116,13 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
 
 ### `managedByConfigOnly`
 
-TypeScript lists every call site that passes the column in an object literal. Check call sites that forward an object by hand, as for `frozen` below. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `dangerouslyInsert` or `dangerouslyPatch`.
+TypeScript lists every call site that passes the column, including objects forwarded whole, as `not assignable to type 'ManagedColumnBlocked'`. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `dangerouslyInsert` or `dangerouslyPatch`.
 
 Existing documents keep their values. A managed column that isn't frozen, such as `updatedAt`, is rewritten on the document's next patch.
 
 ### `frozen`
 
-TypeScript lists every `patch` that passes the column in an object literal. It doesn't list a `patch` that forwards a variable or spread carrying the column (`patch(ctx, "posts", id, args)`): that compiles, then throws `COLUMN_RULE_ERROR`. Check those call sites by hand, using the inventory from step 1. Decide for each one:
+TypeScript lists every `patch` that passes the column, including objects forwarded whole (`patch(ctx, "posts", id, args)`), as `not assignable to type 'FrozenColumnBlocked'`. It can't see a literal `{ orgId: undefined }`, which the runtime still refuses. Decide for each one:
 
 - **A product feature changes the column:** the column isn't really frozen. Ask the user before freezing it.
 - **An admin or migration path changes it on purpose:** use `dangerouslyPatch`.

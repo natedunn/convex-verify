@@ -158,7 +158,7 @@ export const publish = mutation({
 });
 ```
 
-The arguments' types follow from the rules: `insert(ctx, "posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. That check only works on object literals. A variable or spread that carries `authorId` compiles, then throws `COLUMN_RULE_ERROR`. So pass `args` only when the mutation's validator can't contain a blocked column, as here. Otherwise write the fields out.
+The arguments' types follow from the rules. `insert(ctx, "posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. So is forwarding an `args` object that contains `authorId`: blocked columns are typed `ManagedColumnBlocked` / `FrozenColumnBlocked`, which no value fits.
 
 ## 6. Handle the errors on the client
 

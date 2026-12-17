@@ -83,8 +83,8 @@ A plugin that ran on every table needs a `tableName` check now, because `input.d
 
 ## 3. Run the typecheck and fix what it reports
 
-- **`'X' does not exist in type ...` on a `patch`:** `X` is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, so behaviour stays the same.
-- **`'X' does not exist in type ...` on an `insert`:** `X` is now `managedByConfigOnly`. Remove it.
+- **`not assignable to type 'FrozenColumnBlocked'` on a `patch`:** the column is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, or pick the fields out of a forwarded object, and behaviour stays the same.
+- **`not assignable to type 'ManagedColumnBlocked'`:** the column is now `managedByConfigOnly`. Remove it.
 - **An index name rejected in `uniqueColumn`/`uniqueRow`:** see the uniqueness changes in step 4.
 - **`editableColumn` / `requiredColumn` on `onFail` args:** removed. Column rules throw instead of reporting.
 
@@ -96,8 +96,8 @@ Go through each item and fix or confirm it.
 
 **Column rules**
 
-- [ ] **`patch()` throws on frozen columns instead of stripping them.** TypeScript only catches object literals. A variable or a spread that still carries the column compiles, then throws `COLUMN_RULE_ERROR`. In 1.x the same code silently dropped the column. Common case: `patch(ctx, "posts", id, args)`, where `args` came from the client. Find every `patch` and `dangerouslyPatch` call that forwards an object, and pick only the fields it should write.
-- [ ] **The same goes for `insert()` with managed columns.** Forwarding an object that carries a `managedByConfigOnly` column compiles, then throws. The exception is a value of `undefined`: on insert that counts as left out, so the config's value is written.
+- [ ] **`patch()` throws on frozen columns instead of stripping them.** TypeScript catches this, including objects forwarded whole, but only for typed data. Data typed `any`, or cast, still reaches the runtime and throws `COLUMN_RULE_ERROR` where 1.x dropped the column. Look for casts and `v.any()` arguments on `patch` calls.
+- [ ] **A literal `undefined` for a frozen column** (`patch(ctx, "posts", id, { orgId: undefined })`) type-checks, but it throws, because it would remove the field. In 1.x it was dropped. On `insert`, `undefined` for a managed column counts as left out, and the config's value is written.
 - [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `dangerouslyPatch`, or stop doing it.
 - [ ] **A default now applies when the caller passes `undefined` explicitly**, as in `{ status: args.status }` with no `args.status`. 1.x kept the `undefined`, so the field stayed empty, or the schema validator refused the insert.
 
