@@ -183,8 +183,7 @@ A plain `value` function only runs when the caller left the column out, so its r
 
 ### Types
 
-- `managedByConfigOnly` columns are removed from the `insert()` and `patch()` input types.
-- `frozen` columns are removed from the `patch()` input type.
+- `managedByConfigOnly` columns are blocked in `insert()` and `patch()`, and `frozen` columns in `patch()`. A blocked column is typed `ManagedColumnBlocked` or `FrozenColumnBlocked`, which no value fits. So passing one is a type error, even inside a forwarded object or a spread like `patch(ctx, "posts", id, args)`. The one gap is a literal `undefined`, which TypeScript allows on an optional key: on a patch the runtime still refuses it.
 - Columns with a `value` are optional in `insert()`.
 - Each `value` is checked against the column's type, and `managedByConfigOnly` without a `value` is a type error (nothing could ever write the column).
 
@@ -518,8 +517,8 @@ Built-in validation extensions throw `ConvexError` with these codes:
 
 This library provides full type inference:
 
-- `insert()` types make columns with a `value` optional and leave out `managedByConfigOnly` columns
-- `patch()` types leave out `frozen` and `managedByConfigOnly` columns
+- `insert()` types make columns with a `value` optional and block `managedByConfigOnly` columns
+- `patch()` types block `frozen` and `managedByConfigOnly` columns, including in forwarded objects
 - All configs are type-checked against your schema
 - Index names are validated against your schema's indexes
 

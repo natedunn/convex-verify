@@ -372,9 +372,6 @@ export type ManagedKeysForTable<VC, TN> = KeysWhere<
 /** Columns of `TN` that can't change after insert: never in patch input. */
 export type FrozenKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { frozen: true }>;
 
-/** `Omit` for each member of a union, so union tables keep their members' columns. */
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K & keyof T> : never;
-
 /** `MakeOptional` for each member of a union. */
 type DistributiveMakeOptional<T, K extends PropertyKey> = T extends unknown
 	? MakeOptional<T, K & keyof T>
@@ -385,24 +382,56 @@ type DocFor<
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
 > = WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>;
 
-/** What `insert` accepts: no managed columns, and columns with a value are optional. */
+/**
+ * The type of a column a rule blocks. No value fits it, so passing the column is
+ * a type error that quotes the rule, even when it arrives in a forwarded object
+ * or a spread (`patch(ctx, "posts", id, args)`), where TypeScript wouldn't flag
+ * an unknown key.
+ */
+export type ManagedColumnBlocked = {
+	readonly 'managedByConfigOnly: only the config writes this column. Use dangerouslyInsert() or dangerouslyPatch() to set it.': never;
+};
+export type FrozenColumnBlocked = {
+	readonly "frozen: this column can't change after insert. Use dangerouslyPatch() to change it.": never;
+};
+
+/** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
 export type InsertInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = DistributiveMakeOptional<
-	DistributiveOmit<DocFor<S, TN>, ManagedKeysForTable<VC, TN>>,
-	ValueKeysForTable<VC, TN>
->;
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? Prettify<
+					MakeOptional<
+						Omit<Doc, ManagedKeysForTable<VC, TN> & keyof Doc>,
+						ValueKeysForTable<VC, TN> & keyof Doc
+					> & { [K in ManagedKeysForTable<VC, TN> & keyof Doc]?: ManagedColumnBlocked }
+				>
+			: never
+		: never;
 
-/** What `patch` accepts: no managed or frozen columns. */
+/** What `patch` accepts: managed and frozen columns are blocked. */
 export type PatchInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = Partial<
-	DistributiveOmit<DocFor<S, TN>, ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>>
->;
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? Prettify<
+					Partial<
+						Omit<Doc, (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) & keyof Doc>
+					> & {
+						[K in (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) &
+							keyof Doc]?: K extends ManagedKeysForTable<VC, TN>
+							? ManagedColumnBlocked
+							: FrozenColumnBlocked;
+					}
+				>
+			: never
+		: never;
 
 /** What `dangerouslyInsert` accepts: any column; columns with a value are optional. */
 export type DangerousInsertInput<

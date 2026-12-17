@@ -397,6 +397,42 @@ function assertValueShapesAndUnionTables(
 
 void assertValueShapesAndUnionTables;
 
+function assertForwardedObjectsAreChecked(
+	ctx: MutationCtxForSchema<typeof schema>,
+	postId: GenericId<'posts'>,
+	args: { title: string; slug: string; authorId: string; orgId: string; updatedAt: number },
+) {
+	const { insert, patch, dangerouslyInsert, dangerouslyPatch } = verifyConfig(schema, {
+		columns: {
+			posts: {
+				orgId: { frozen: true },
+				authorId: { value: 'system', managedByConfigOnly: true, frozen: true },
+				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+			},
+		},
+	});
+
+	// A forwarded object or a spread that carries a blocked column is a type error,
+	// not only an object literal.
+	// @ts-expect-error authorId is managedByConfigOnly
+	void insert(ctx, 'posts', args);
+	// @ts-expect-error authorId is managedByConfigOnly
+	void insert(ctx, 'posts', { ...args });
+	// @ts-expect-error orgId is frozen
+	void patch(ctx, 'posts', postId, { title: args.title, orgId: args.orgId });
+	// @ts-expect-error updatedAt is managedByConfigOnly
+	void patch(ctx, 'posts', postId, { ...args });
+
+	// Picking the fields works, and the escape hatches accept the whole object.
+	const { authorId: _authorId, updatedAt: _updatedAt, ...rest } = args;
+	void insert(ctx, 'posts', rest);
+	void patch(ctx, 'posts', postId, { title: args.title });
+	void dangerouslyInsert(ctx, 'posts', args);
+	void dangerouslyPatch(ctx, 'posts', postId, args);
+}
+
+void assertForwardedObjectsAreChecked;
+
 describe('verifyConfig compile-time assertions', () => {
 	it('keeps the type assertions file in the runtime suite', () => {
 		expect(true).toBe(true);
