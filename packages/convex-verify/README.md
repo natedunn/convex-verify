@@ -21,6 +21,17 @@ bun add convex-verify
 
 - `convex` >= 1.34.1 (tested with 1.34.1 and 1.51.2)
 
+## Using with AI agents
+
+convex-verify ships an [agent skill](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify) for coding agents (Claude Code, Codex, Cursor, Antigravity and others). It has step-by-step guides for three cases: starting a new app, adding convex-verify to an existing app with data, and upgrading from 1.x.
+
+```bash
+npx skills add natedunn/convex-verify   # install it from GitHub
+npx skills sync                          # or link the copy in node_modules, which matches your installed version
+```
+
+An agent without skills support can read `node_modules/convex-verify/skills/convex-verify/SKILL.md` directly.
+
 ## Quick Start
 
 ```ts
@@ -305,6 +316,8 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 ## Upgrading from 1.x
 
+The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-1x.md) walks through it step by step, including the 1.0 wrapper API (`uniqueRowConfig(...)`, `plugins`, `createValidatePlugin`). It's written for agents but reads fine for people.
+
 `columns` replaces `defaultValues` and `protectedColumns`:
 
 | 1.x                                                           | 2.x                                                                                |
@@ -317,11 +330,21 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 Behaviour changes to check:
 
-- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `editableColumn` is gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`.
+- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `editableColumn` is gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript only catches object literals: forwarding an `args` object that still carries the column compiles, then throws.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
 - **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.
 
-Version `2.0.0` also removes the old helper-wrapper API: `defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig` and `uniqueColumnConfig`.
+Uniqueness fixes that can refuse writes that 1.x allowed:
+
+- **`uniqueColumn` reads the checked field from the index definition**, not the index name minus `by_`. An index like `by_userEmail` on `email` enforced nothing in 1.x.
+- **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce only its first field.
+- **`queryExistingWithNullish` works now.** In 1.x it did nothing.
+- **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
+- **`patch()` with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document.
+
+Before upgrading, check for existing duplicates on every unique field. The upgrade guide has a query that finds them.
+
+The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig`, `uniqueColumnConfig`) are gone. Pass plain objects instead.
 
 ---
 

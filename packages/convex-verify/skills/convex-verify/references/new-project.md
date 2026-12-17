@@ -1,0 +1,224 @@
+# Start a new app with convex-verify
+
+This guide covers an app with no data you need to keep. If the app already has data or direct `ctx.db` writes, use [existing-project.md](existing-project.md).
+
+## 1. Install
+
+```bash
+npm install convex-verify
+```
+
+It needs `convex` 1.34.1 or later.
+
+## 2. Pick a rule for each column
+
+Go through each table and decide:
+
+| The column... | Rule |
+| --- | --- |
+| has a sensible starting value the caller may override (`status: "draft"`) | `value` |
+| comes from the server, never the caller (the signed-in author, `updatedAt`) | `value` + `managedByConfigOnly` |
+| identifies or owns the row and never changes (`authorId`, `orgId`) | `frozen` (plus the two above if the server sets it) |
+| must not repeat (email, username) | `uniqueColumn`, on a one-field index |
+| must not repeat within a scope (slug per author, name per org) | `uniqueRow`, on an index of the scope fields plus the column |
+| needs cleaning before it's stored or compared (trim, lowercase) | an extension |
+
+You don't need a `createdAt` column: Convex sets `_creationTime` on every document.
+
+## 3. Schema: add the indexes the uniqueness rules use
+
+```ts
+// convex/schema.ts
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+export default defineSchema({
+	users: defineTable({
+		tokenIdentifier: v.string(),
+		email: v.string(),
+		name: v.string(),
+	})
+		.index("by_token", ["tokenIdentifier"])
+		.index("by_email", ["email"]),
+
+	posts: defineTable({
+		authorId: v.id("users"),
+		slug: v.string(),
+		title: v.string(),
+		status: v.union(v.literal("draft"), v.literal("published")),
+		updatedAt: v.number(),
+	}).index("by_author_slug", ["authorId", "slug"]),
+});
+```
+
+`by_token` also lets value functions find the signed-in user.
+
+## 4. `convex/verify.ts`: the config
+
+```ts
+// convex/verify.ts
+import { createExtension, verifyConfig, type ColumnValueCtx } from "convex-verify";
+import { ConvexError } from "convex/values";
+
+import type { DataModel } from "./_generated/dataModel";
+import schema from "./schema";
+
+// Value functions get a read-only ctx: `auth`, and a `db` that can only read.
+async function signedInTokenIdentifier(ctx: ColumnValueCtx) {
+	const identity = await ctx.auth.getUserIdentity();
+	if (!identity) throw new ConvexError({ code: "NOT_SIGNED_IN", message: "Sign in first." });
+	return identity.tokenIdentifier;
+}
+
+async function signedInUserId(ctx: ColumnValueCtx<DataModel>) {
+	const tokenIdentifier = await signedInTokenIdentifier(ctx);
+	const user = await ctx.db
+		.query("users")
+		.withIndex("by_token", (q) => q.eq("tokenIdentifier", tokenIdentifier))
+		.unique();
+	if (!user) throw new ConvexError({ code: "NO_USER", message: "Create your profile first." });
+	return user._id;
+}
+
+// Extensions run before the uniqueness checks, so the check sees the lowercased email.
+const lowercaseEmail = createExtension(schema, (input) => {
+	if (input.tableName !== "users" || input.data.email === undefined) return input.data;
+	return { ...input.data, email: input.data.email.trim().toLowerCase() };
+});
+
+export const { insert, patch, dangerouslyInsert, dangerouslyPatch } = verifyConfig(schema, {
+	columns: {
+		users: {
+			tokenIdentifier: { value: signedInTokenIdentifier, managedByConfigOnly: true, frozen: true },
+		},
+		posts: {
+			status: { value: "draft" },
+			authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
+			updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+		},
+	},
+	uniqueColumn: {
+		users: ["by_token", "by_email"],
+	},
+	uniqueRow: {
+		posts: ["by_author_slug"],
+	},
+	extensions: [lowercaseEmail],
+});
+```
+
+Notes:
+
+- Value functions can be inline (`value: async (ctx) => ...`, where `ctx` is typed for you) or named. Type a named one's `ctx` as `ColumnValueCtx` when it only uses `auth`, and as `ColumnValueCtx<DataModel>` when it reads tables.
+- A Convex file can export plain functions like these: only exports wrapped in `query`, `mutation` or `action` become API functions.
+- Export `dangerouslyInsert` and `dangerouslyPatch` for seeds and admin fixes. Don't use them in product code.
+
+## 5. Write through the helpers
+
+```ts
+// convex/users.ts
+import { v } from "convex/values";
+
+import { mutation } from "./_generated/server";
+import { insert } from "./verify";
+
+export const createProfile = mutation({
+	args: { email: v.string(), name: v.string() },
+	// tokenIdentifier comes from the config, so it isn't an argument.
+	handler: (ctx, args) => insert(ctx, "users", args),
+});
+```
+
+```ts
+// convex/posts.ts
+import { ConvexError, v } from "convex/values";
+
+import { mutation } from "./_generated/server";
+import { insert, patch } from "./verify";
+
+export const create = mutation({
+	args: { slug: v.string(), title: v.string() },
+	// status gets "draft"; authorId and updatedAt come from the config.
+	handler: (ctx, args) => insert(ctx, "posts", args),
+});
+
+export const publish = mutation({
+	args: { id: v.id("posts") },
+	handler: async (ctx, { id }) => {
+		// convex-verify doesn't check who may edit a row: do that yourself.
+		const post = await ctx.db.get("posts", id);
+		const identity = await ctx.auth.getUserIdentity();
+		const author = post && (await ctx.db.get("users", post.authorId));
+		if (!author || author.tokenIdentifier !== identity?.tokenIdentifier) {
+			throw new ConvexError({ code: "FORBIDDEN", message: "Only the author can publish." });
+		}
+		// updatedAt is written again automatically.
+		await patch(ctx, "posts", id, { status: "published" });
+	},
+});
+```
+
+The arguments' types follow from the rules: `insert(ctx, "posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. That check only works on object literals. A variable or spread that carries `authorId` compiles, then throws `COLUMN_RULE_ERROR`. So pass `args` only when the mutation's validator can't contain a blocked column, as here. Otherwise write the fields out.
+
+## 6. Handle the errors on the client
+
+```ts
+// src/errors.ts (client)
+import { ConvexError } from "convex/values";
+
+export function messageFor(error: unknown) {
+	if (error instanceof ConvexError && error.data?.code === "UNIQUE_ROW_VERIFICATION_ERROR") {
+		return "You already have a post with that slug.";
+	}
+	return "Something went wrong.";
+}
+```
+
+The other codes are listed in [SKILL.md](../SKILL.md#errors).
+
+## Test it
+
+With [convex-test](https://docs.convex.dev/testing/convex-test) and Vitest (`environment: "edge-runtime"`, `server.deps.inline: ["convex-test"]`):
+
+```ts
+// convex/posts.test.ts
+/// <reference types="vite/client" />
+import { convexTest } from "convex-test";
+import { expect, test } from "vitest";
+
+import { api } from "./_generated/api";
+import schema from "./schema";
+
+const modules = import.meta.glob("./**/*.ts");
+
+test("posts get their author and a draft status, and slugs are unique per author", async () => {
+	const t = convexTest(schema, modules);
+	const alice = t.withIdentity({ tokenIdentifier: "alice" });
+	await alice.mutation(api.users.createProfile, { email: "Alice@Example.com", name: "Alice" });
+
+	const id = await alice.mutation(api.posts.create, { slug: "hello", title: "Hello" });
+	const post = await t.run((ctx) => ctx.db.get("posts", id));
+	expect(post).toMatchObject({ status: "draft", slug: "hello" });
+
+	await expect(alice.mutation(api.posts.create, { slug: "hello", title: "Again" })).rejects.toThrow(
+		/unique/i,
+	);
+});
+
+test("emails are unique after lowercasing", async () => {
+	const t = convexTest(schema, modules);
+	await t.withIdentity({ tokenIdentifier: "a" }).mutation(api.users.createProfile, { email: "A@x.com", name: "A" });
+	await expect(
+		t.withIdentity({ tokenIdentifier: "b" }).mutation(api.users.createProfile, { email: "a@X.com", name: "B" }),
+	).rejects.toThrow(/unique/i);
+});
+```
+
+Add one test per rule. Write the data that should be refused and assert the error.
+
+## Checklist
+
+- [ ] Every index named in `uniqueColumn` and `uniqueRow` is in the schema.
+- [ ] Mutations call `insert` and `patch` from `./verify`; `rg -n "db\.(insert|patch|replace)\(" convex/` shows nothing else for configured tables.
+- [ ] The typecheck passes with no casts on the helpers' arguments.
+- [ ] A test exists for each rule.
