@@ -21,6 +21,17 @@ bun add convex-verify
 
 - `convex` >= 1.34.1 (tested with 1.34.1 and 1.51.2)
 
+## Using with AI agents
+
+convex-verify ships an [agent skill](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify) for coding agents (Claude Code, Codex, Cursor, Antigravity and others). It has step-by-step guides for three cases: starting a new app, adding convex-verify to an existing app with data, and upgrading from 1.x.
+
+```bash
+npx skills add natedunn/convex-verify   # install it from GitHub
+npx skills sync                          # or link the copy in node_modules, which matches your installed version
+```
+
+An agent without skills support can read `node_modules/convex-verify/skills/convex-verify/SKILL.md` directly.
+
 ## Quick Start
 
 ```ts
@@ -128,8 +139,8 @@ const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = v
 | ------------------- | --------------------------------------------------------------------------------- |
 | `insert`            | Insert with column rules applied, then extensions and uniqueness checks           |
 | `patch`             | Patch with column rules applied, then extensions and uniqueness checks            |
-| `dangerouslyInsert` | Insert exactly what you pass, including `managedByConfigOnly` columns             |
-| `dangerouslyPatch`  | Patch exactly what you pass, including `frozen` and `managedByConfigOnly` columns |
+| `dangerouslyInsert` | Insert that may also set `managedByConfigOnly` columns                            |
+| `dangerouslyPatch`  | Patch that may also set `frozen` and `managedByConfigOnly` columns                |
 | `verify`            | Built-in verifier functions for configured features only                          |
 | `config`            | Passive typed snapshot of the built-in config that was passed in                  |
 
@@ -167,7 +178,7 @@ What each write does:
 
 ### Value functions
 
-A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`). It can't write anything: what it returns is the value for its own column.
+A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`, `normalizeId`, `system`). It can't write anything: what it returns is the value for its own column.
 
 ```ts
 import type { ColumnValueCtx } from "convex-verify";
@@ -179,7 +190,7 @@ async function signedInUserId(ctx: ColumnValueCtx) {
 }
 ```
 
-A plain `value` function only runs when the caller left the column out, so its reads only happen when needed.
+A plain `value` function only runs when the caller left the column out, so its reads only happen when needed. A `managedByConfigOnly` column's function runs on every insert, and on every patch unless the column is frozen.
 
 ### Types
 
@@ -189,7 +200,7 @@ A plain `value` function only runs when the caller left the column out, so its r
 
 ### Escape hatches: `dangerouslyInsert()` and `dangerouslyPatch()`
 
-They write exactly what you pass, lifting both `managedByConfigOnly` and `frozen`. Nothing else is lifted: extensions and uniqueness checks still run, and a column you leave out still gets its value.
+They let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `insert()` and `patch()`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` still rewrites `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it.
 
 ```ts
 // Import a post and keep its original author and timestamp.
@@ -305,6 +316,8 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 ## Upgrading from 1.x
 
+The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-1x.md) walks through it step by step, including the 1.0 wrapper API (`uniqueRowConfig(...)`, `plugins`, `createValidatePlugin`). It's written for agents but reads fine for people.
+
 `columns` replaces `defaultValues` and `protectedColumns`:
 
 | 1.x                                                           | 2.x                                                                                |
@@ -317,11 +330,24 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 Behaviour changes to check:
 
-- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `editableColumn` is gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`.
+- **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `onFail`'s `editableColumn` and `requiredColumn` are gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript flags these calls, forwarded objects included.
+- **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
 - **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.
 
-Version `2.0.0` also removes the old helper-wrapper API: `defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig` and `uniqueColumnConfig`.
+Uniqueness fixes that can refuse writes that 1.x allowed:
+
+- **`uniqueColumn` reads the checked field from the index definition**, not the index name minus `by_`. An index like `by_userEmail` on `email` enforced nothing in 1.x.
+- **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce its first field, or nothing if its name didn't match that field.
+- **Convex's `by_id` and `by_creation_time` indexes are rejected** in both.
+- **`queryExistingWithNullish` (a `uniqueRow` option) works now.** In 1.x it did nothing.
+- **`identifiers` is removed.** In 1.x a row that matched any listed field counted as the same document, so a duplicate could get in (two users with one email, because they shared a `clerkId`). Now only the row being patched counts. Delete the option, and write `uniqueColumn` entries as plain index names.
+- **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
+- **`patch()` with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document. Direct `verify.uniqueRow` / `verify.uniqueColumn` calls check the id too.
+
+Before upgrading, check for existing duplicates on every unique field. The upgrade guide has a query that finds them.
+
+The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig`, `uniqueColumnConfig`) are gone. Pass plain objects instead.
 
 ---
 
@@ -400,19 +426,20 @@ type ExtensionInput = {
 	operation: "insert" | "patch";
 	patchId?: GenericId; // Document ID (patch only)
 	schema: SchemaDefinition; // Schema reference
-	data: unknown;
+	onFail?: OnFailCallback; // The caller's onFail, if it passed one
+	data: unknown; // The data so far: column rules and earlier extensions have run
 };
 ```
 
 ### Example: Required Fields
 
 ```ts
-const requiredFields = createExtension<typeof schema>((input) => {
+const requiredFields = createExtension(schema, (input) => {
 	if (input.tableName !== "posts" || input.operation === "patch") {
 		return input.data;
 	}
 
-	for (const field of ["title", "content"]) {
+	for (const field of ["title", "content"] as const) {
 		if (!input.data[field]) {
 			throw new ConvexError({
 				code: "VALIDATION_ERROR",
@@ -428,7 +455,7 @@ const requiredFields = createExtension<typeof schema>((input) => {
 ### Example: Async Authorization Check
 
 ```ts
-const ownership = createExtension<typeof schema>(async (input) => {
+const ownership = createExtension(schema, async (input) => {
 	if (input.tableName !== "posts" || input.operation !== "patch") {
 		return input.data;
 	}
@@ -436,7 +463,7 @@ const ownership = createExtension<typeof schema>(async (input) => {
 	const doc = await input.ctx.db.get(input.tableName, input.patchId);
 	const identity = await input.ctx.auth.getUserIdentity();
 
-	if (doc?.ownerId !== identity?.subject) {
+	if (doc?.authorId !== identity?.subject) {
 		throw new ConvexError({
 			code: "UNAUTHORIZED",
 			message: "You don't have permission to edit this document",
@@ -480,7 +507,7 @@ await insert(ctx, "posts", data, {
 
 ### Error Types
 
-Built-in validation extensions throw `ConvexError` with these codes:
+The built-in rules throw `ConvexError` with these codes:
 
 - `COLUMN_RULE_ERROR` - A column rule refused the write (`data.column` names the column)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
