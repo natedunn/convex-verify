@@ -32,6 +32,11 @@ export type {
 	UniqueRowConflict,
 	UniqueColumnErrorData,
 	UniqueRowErrorData,
+	// Uniqueness audit
+	FindViolationsFn,
+	FindViolationsOptions,
+	FindViolationsResult,
+	UniqueViolation,
 	// Config data types
 	ColumnValueCtx,
 	ColumnValue,

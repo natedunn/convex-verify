@@ -126,12 +126,12 @@ Go through each item and fix or confirm it.
 
 **Uniqueness** (fixed in 2.x, and stricter as a result)
 
-- [ ] **`uniqueColumn` reads the checked field from the index definition.** 1.x stripped `by_` from the index name. An index whose name didn't match its field (`by_userEmail` on `email`) enforced nothing in 1.x, and enforces `email` in 2.x. Look for existing duplicates on those fields with the audit query in [existing-project.md](existing-project.md#uniquecolumn--uniquerow), and ask the user how to resolve them.
+- [ ] **`uniqueColumn` reads the checked field from the index definition.** 1.x stripped `by_` from the index name. An index whose name didn't match its field (`by_userEmail` on `email`) enforced nothing in 1.x, and enforces `email` in 2.x. Look for existing duplicates on those fields with `verify.findViolations`, as in [existing-project.md](existing-project.md#uniquecolumn--uniquerow), and ask the user how to resolve them.
 - [ ] **`uniqueColumn` only accepts one-field indexes**, and `uniqueRow` only accepts indexes with two or more fields. In 1.x a compound index in `uniqueColumn` enforced its first field when the name matched that field (`by_orgId` on `["orgId", "name"]`), and nothing otherwise (`by_org_name`). To make that first field unique, add a one-field index for it. To make the combination unique, move the index to `uniqueRow`. Either way, look for existing duplicates first.
 - [ ] **Convex's `by_id` and `by_creation_time` indexes are rejected** in `uniqueRow` and `uniqueColumn`. Remove them: `_id` is already unique.
 - [ ] **`queryExistingWithNullish` (a `uniqueRow` option) now works.** In 1.x it did nothing. If it's set, missing and `null` values now count as equal, so writes that passed before may be refused.
-- [ ] **Rows that are already duplicates now raise a uniqueness error.** Patching an indexed field of such a row is refused until the duplicate is resolved.
-- [ ] **`identifiers` is removed.** In 1.x a matching row counted as "the same document" when any listed field matched, on insert and on patch. So `identifiers: ["_id", "clerkId"]` let a second user row with the same email in if it had the same `clerkId`. In 2.x only the row being patched counts as the same document. Writes that relied on it now fail with a uniqueness error, and duplicates it let in show up in the audit query. If the code inserted with it to mean "this user may already exist", look the row up first (by `clerkId`, say), then patch it or insert a new one.
+- [ ] **Rows that are already duplicates now raise a uniqueness error.** Patching an indexed field of such a row is refused until the duplicate is resolved. `verify.findViolations` lists them.
+- [ ] **`identifiers` is removed.** In 1.x a matching row counted as "the same document" when any listed field matched, on insert and on patch. So `identifiers: ["_id", "clerkId"]` let a second user row with the same email in if it had the same `clerkId`. In 2.x only the row being patched counts as the same document. Writes that relied on it now fail with a uniqueness error, and duplicates it let in show up in `verify.findViolations`. If the code inserted with it to mean "this user may already exist", look the row up first (by `clerkId`, say), then patch it or insert a new one.
 
 **Patch ids**
 
@@ -154,4 +154,4 @@ The first two should return nothing, and the third only `convex/functions.ts`. T
 
 - [ ] The typecheck passes with no casts added to `ctx.db` arguments.
 - [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).
-- [ ] The step 5 items are resolved, and the uniqueness audit found nothing or the user decided what to do.
+- [ ] The step 5 items are resolved, and `verify.findViolations` found no duplicates on any unique index, or the user decided what to do with them.

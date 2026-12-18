@@ -37,7 +37,7 @@ npm install convex-verify convex-helpers
 import { verifyConfig } from "convex-verify";
 import schema from "./schema";
 
-export const { wrapDb } = verifyConfig(schema, {});
+export const { wrapDb, verify } = verifyConfig(schema, {});
 ```
 
 Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app already wraps its mutations (Triggers, row-level security), put `wrapDb` innermost: `triggers.wrapDB(wrapDb(ctx))`, as in [SKILL.md](../SKILL.md#with-triggers).
@@ -69,45 +69,43 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
    - A patch that doesn't touch the index's fields is allowed.
    - Rows whose field is missing or `null` never conflict.
 
-   This query pages through the index, so duplicates sit next to each other, and it stays within Convex's read limits on large tables:
+   `verify.findViolations` lists them. It works on any index, so the rule doesn't need to be on yet, and it pages through the index to stay within Convex's read limits:
 
    ```ts
-   import { v } from "convex/values";
+   // convex/audit.ts
+   import { paginationOptsValidator } from "convex/server";
+   import { internalAction, internalQuery } from "./_generated/server";
+   import { internal } from "./_generated/api";
+   import type { FindViolationsResult, UniqueViolation } from "convex-verify";
+   import { verify } from "./verify";
 
-   import { internalQuery } from "./_generated/server";
+   export const emailDuplicates = internalQuery({
+   	args: { paginationOpts: paginationOptsValidator },
+   	handler: (ctx, { paginationOpts }) =>
+   		verify.findViolations(ctx, "users", "by_email", paginationOpts),
+   });
 
-   // Pages through users in email order, so duplicates sit next to each other.
-   // Run until isDone, passing back continueCursor and lastEmail:
-   //   npx convex run audit:duplicateEmails '{"cursor": null}'
-   export const duplicateEmails = internalQuery({
-   	args: { cursor: v.union(v.string(), v.null()), lastEmail: v.optional(v.string()) },
-   	handler: async (ctx, { cursor, lastEmail }) => {
-   		const page = await ctx.db
-   			.query("users")
-   			.withIndex("by_email")
-   			.paginate({ cursor, numItems: 1000 });
-
-   		const duplicates: { email: string; id: string }[] = [];
-   		let previous = lastEmail;
-   		for (const user of page.page) {
-   			// Missing and null values never conflict, so they aren't duplicates.
-   			if (user.email === undefined || user.email === null) continue;
-   			if (user.email === previous) duplicates.push({ email: user.email, id: user._id });
-   			previous = user.email;
+   // npx convex run audit:allEmailDuplicates
+   export const allEmailDuplicates = internalAction({
+   	args: {},
+   	handler: async (ctx): Promise<UniqueViolation<"users">[]> => {
+   		const violations: UniqueViolation<"users">[] = [];
+   		let cursor: string | null = null;
+   		for (;;) {
+   			const page: FindViolationsResult<"users"> = await ctx.runQuery(internal.audit.emailDuplicates, {
+   				paginationOpts: { cursor, numItems: 1000 },
+   			});
+   			violations.push(...page.violations);
+   			if (page.isDone) return violations;
+   			cursor = page.continueCursor;
    		}
-   		return {
-   			duplicates,
-   			continueCursor: page.continueCursor,
-   			lastEmail: previous,
-   			isDone: page.isDone,
-   		};
    	},
    });
    ```
 
-   For a `uniqueRow` index, compare every field of the index instead of only `email`.
+   Each violation is `{ id, existingId, values }`: `id` repeats the values of `existingId`, the oldest row that has them. Missing and `null` values are skipped, like the rule; for a `uniqueRow` index with `queryExistingWithNullish: true`, the audit compares them too. Call `findViolations` once per Convex function: it uses `.paginate()`, which Convex allows once. Delete `audit.ts` when you're done, or keep it to run in CI.
 3. **Ask the user how to resolve the duplicates.** You could merge them, rename one, or archive one. Don't delete user data on your own.
-4. **If you add a normalizing extension** (lowercase, trim), normalize the existing rows first, in a migration. Otherwise `A@x.com` stored before the extension and a new `a@x.com` won't be seen as the same value. To find duplicates by the normalized value, compare normalized keys while scanning, rather than comparing neighbours in the index.
+4. **If you add a normalizing extension** (lowercase, trim), normalize the existing rows first, in a migration. Otherwise `A@x.com` stored before the extension and a new `a@x.com` won't be seen as the same value. `findViolations` compares stored values, so run it after that migration.
 
 ### `value`
 

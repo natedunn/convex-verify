@@ -51,6 +51,7 @@ The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` i
   - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
   - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
   - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the table-name check and the `ctx.dangerously*` escape hatches
+  - `findViolations.ts` - `verify.findViolations`: the read-only, paginated uniqueness audit
   - `types.ts` - TypeScript types and type extraction helpers
 
 - **`src/utils/`** - Shared utilities
@@ -71,6 +72,8 @@ Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, froze
 Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch and replace only the written row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through. A conflict's `ConvexError` data carries `tableName`, `index`, `column`/`columns` and `existingId` (`UniqueColumnConflict` / `UniqueRowConflict`); there is no `onFail` callback.
 
 Verified db: `wrapDb(ctx)` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace }`. Its `db` runs the pipeline above, writing through the original `ctx.db`; extensions and value functions get a ctx whose `db` is the verified one. Writes must name the table (id-only forms throw). The escape hatches call `this.db` (the outermost `ctx.db`, so Triggers still fire) with a copy of the value marked in one of two private WeakSets; the verified db lifts `managedByConfigOnly`/`frozen` for a `dangerously` mark and writes straight through for a `skipAllRules` mark. The `skipAllRules` overloads take Convex's own input types. A wrapper that copies the value drops the mark, so the write goes through the rules instead. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests; `convex-helpers` is a devDependency only.
+
+Audit: `verify.findViolations(ctx, table, index, { cursor, numItems, queryExistingWithNullish? })` is on `verify` even with an empty config and takes any user index. It paginates the index once (one call per Convex function, like `.paginate()`) and reports each row whose values equal the previous group's, with `existingId` the oldest row. Its cursor wraps Convex's cursor plus the last group's key and first id, so a group split across pages is reported once per duplicate. Missing/`null` values are skipped unless `queryExistingWithNullish` (default: the index's `uniqueRow` entry). It only reports.
 
 Bulk writes: there is no `insertMany`, on purpose. A loop over `ctx.db.insert` in one mutation is already all or nothing and catches duplicates inside the batch, and Convex's own read limit (4,096 index reads per mutation) fails cleanly. The README's "Bulk writes" section has the per-row cost and a tested batch-and-reschedule recipe. Don't add a batch API unless the user asks for one.
 
