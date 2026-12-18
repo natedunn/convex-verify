@@ -100,6 +100,8 @@ Go through each item and fix or confirm it.
 - [ ] **`patch()` throws on frozen columns instead of stripping them.** TypeScript catches this, including objects forwarded whole, but only for typed data. Data typed `any`, or cast, still reaches the runtime and throws `COLUMN_RULE_ERROR` where 1.x dropped the column. Look for casts and `v.any()` arguments on `patch` calls.
 - [ ] **A literal `undefined` for a frozen column** (`patch(ctx, "posts", id, { orgId: undefined })`) type-checks, but it throws, because it would remove the field. In 1.x it was dropped. On `insert`, `undefined` for a managed column counts as left out, and the config's value is written.
 - [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `dangerouslyPatch`, or stop doing it.
+- [ ] **`ctx.db.replace` calls on configured tables skipped every rule in 1.x.** 2.x has `replace(ctx, table, id, doc)`: switch them over. It removes plain columns you leave out, like `ctx.db.replace`, but fills values, rewrites managed columns and keeps frozen ones. Passing a frozen column to it is refused; use `dangerouslyReplace` to restore a document exactly.
+- [ ] **Extensions also run on `replace`,** with `operation: "replace"`, `patchId`, and the whole document as `data`. An extension that treats every operation other than `"insert"` as a partial patch still works, but check any that compare `operation` against `"patch"` alone.
 - [ ] **A default now applies when the caller passes `undefined` explicitly**, as in `{ status: args.status }` with no `args.status`. 1.x kept the `undefined`, so the field stayed empty, or the schema validator refused the insert.
 
 **Uniqueness** (fixed in 2.x, and stricter as a result)

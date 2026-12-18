@@ -5,7 +5,7 @@ description: Sets up and maintains convex-verify, which checks and fills Convex 
 
 # convex-verify
 
-convex-verify checks Convex writes against rules you declare once, typed from your schema. `verifyConfig(schema, config)` returns `insert` and `patch` helpers. Every write that goes through them applies the rules, and TypeScript enforces them as well.
+convex-verify checks Convex writes against rules you declare once, typed from your schema. `verifyConfig(schema, config)` returns `insert`, `patch` and `replace` helpers. Every write that goes through them applies the rules, and TypeScript enforces them as well.
 
 **The rules only apply to writes that go through these helpers.** A direct `ctx.db.insert`, `ctx.db.patch` or `ctx.db.replace` skips all of them.
 
@@ -28,7 +28,7 @@ The full API reference is the package README (`node_modules/convex-verify/README
 import { createExtension, verifyConfig, type ColumnValueCtx } from "convex-verify";
 import schema from "./schema";
 
-export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = verifyConfig(schema, {
+export const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(schema, {
 	columns: {
 		posts: {
 			status: { value: "draft" }, // filled on insert when left out
@@ -44,25 +44,27 @@ export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, confi
 });
 ```
 
-Then call `insert(ctx, "posts", data)` and `patch(ctx, "posts", id, data)` in mutations, where you would have called `ctx.db.insert` and `ctx.db.patch`. `patch` always takes the table name.
+Then call `insert(ctx, "posts", data)`, `patch(ctx, "posts", id, data)` and `replace(ctx, "posts", id, doc)` in mutations, where you would have called `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. `patch` and `replace` always take the table name.
 
 ## What each write does
 
-| | `insert` | `patch` |
-| --- | --- | --- |
-| `value` | Filled when the caller leaves the column out or passes `undefined` | Never filled: values fill new documents, not changes |
-| `managedByConfigOnly` | Always written from `value`; the caller can't pass it | Written again from `value` unless it's also `frozen`; the caller can't pass it |
-| `frozen` | Allowed | Refused, even as `undefined` (that would remove the field) |
-| uniqueness | Every matching row conflicts | Only checked when the patch touches a field of the index |
+| | `insert` | `patch` | `replace` |
+| --- | --- | --- | --- |
+| `value` | Filled when the caller leaves the column out or passes `undefined` | Never filled: values fill new documents, not changes | Filled, as on insert |
+| `managedByConfigOnly` | Always written from `value`; the caller can't pass it | Written again from `value` unless it's also `frozen`; the caller can't pass it | As on patch |
+| `frozen` | Allowed | Refused, even as `undefined` (that would remove the field) | Refused; keeps its stored value |
+| uniqueness | Every matching row conflicts | Only checked when the patch touches a field of the index | Checked on the whole new document; the replaced row doesn't conflict with itself |
 
-Order: column rules → `extensions` → (patch: frozen check) → `uniqueRow` → `uniqueColumn` → the write.
+`replace` removes the fields you leave out, like `ctx.db.replace`, but only plain columns: a column with a rule is filled, rewritten or kept.
 
-`dangerouslyInsert` and `dangerouslyPatch` let you pass `managedByConfigOnly` and `frozen` columns. Extensions and uniqueness checks still run. A managed column you leave out is still written from its `value`, on `dangerouslyPatch` too (unless it's frozen): pass the stored value to keep it.
+Order: column rules → `extensions` → (patch, replace: frozen check) → `uniqueRow` → `uniqueColumn` → the write.
+
+`dangerouslyInsert`, `dangerouslyPatch` and `dangerouslyReplace` let you pass `managedByConfigOnly` and `frozen` columns. Extensions and uniqueness checks still run. A managed column you leave out is still written from its `value`, on `dangerouslyPatch` and `dangerouslyReplace` too (unless it's frozen): pass the stored value to keep it. `dangerouslyReplace` keeps a frozen column you leave out; pass `undefined` to remove it.
 
 ## Hard rules
 
-1. **Route every write to a configured table through the helpers.** Direct `ctx.db.insert`/`patch`/`replace` calls skip the rules. There is no `replace` helper in 2.0: on a table with rules, use `patch`.
-2. **Never work around a convex-verify type error with a cast.** If TypeScript says a value `is not assignable to type 'ManagedColumnBlocked'` or `'FrozenColumnBlocked'`, a column rule blocked that column. This also applies when it's inside a forwarded object or a spread. The runtime refuses it anyway, with `COLUMN_RULE_ERROR`. Remove the column from the call. If the write really must set it (seeding, an import, a migration, an admin fix), use `dangerouslyInsert` or `dangerouslyPatch`. If product code routinely needs to change a frozen column, the column shouldn't be frozen: ask the user.
+1. **Route every write to a configured table through the helpers.** Direct `ctx.db.insert`/`patch`/`replace` calls skip the rules. Use `insert`, `patch` and `replace` from the config instead.
+2. **Never work around a convex-verify type error with a cast.** If TypeScript says a value `is not assignable to type 'ManagedColumnBlocked'` or `'FrozenColumnBlocked'`, a column rule blocked that column. This also applies when it's inside a forwarded object or a spread. The runtime refuses it anyway, with `COLUMN_RULE_ERROR`. Remove the column from the call. If the write really must set it (seeding, an import, a migration, restoring a backup, an admin fix), use `dangerouslyInsert`, `dangerouslyPatch` or `dangerouslyReplace`. If product code routinely needs to change a frozen column, the column shouldn't be frozen: ask the user.
 3. **Don't send a blocked column as `undefined` either.** TypeScript allows a literal `undefined` on an optional key, but `patch` refuses a frozen column even as `undefined`, because that would remove the field. Leave the key out.
 4. **`value` never backfills.** It fills new inserts only. Existing documents keep what they have, and the schema validator still applies to them.
 5. **Uniqueness needs an index in the schema first.** `uniqueColumn` takes one-field indexes; `uniqueRow` takes indexes with two or more fields. The checked fields are read from the index definition, not its name. Unknown index names are type errors. A `uniqueColumn` entry is just the index name. On `patch`, only the patched row is the same document; every other row with the same values conflicts, and there is no option to change that (1.x's `identifiers` is gone).
@@ -78,10 +80,10 @@ Every built-in failure is a `ConvexError` whose `data` has a `code` and a `messa
 
 | `code` | Meaning |
 | --- | --- |
-| `COLUMN_RULE_ERROR` | The write passed a column that a rule blocks. `data.column` names it. |
+| `COLUMN_RULE_ERROR` | The write passed a column that a rule blocks, or an extension changed a frozen column. `data.column` names it. |
 | `UNIQUE_ROW_VERIFICATION_ERROR` | Another row has the same values for every field of a `uniqueRow` index |
 | `UNIQUE_COLUMN_VERIFICATION_ERROR` | Another row has the same value for a `uniqueColumn` index |
-| `ID_TABLE_MISMATCH_ERROR` | `patch` got an id from a different table than the one named |
+| `ID_TABLE_MISMATCH_ERROR` | `patch` or `replace` got an id from a different table than the one named |
 
 On the client, check `error instanceof ConvexError && error.data.code === "..."`.
 

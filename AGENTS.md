@@ -38,7 +38,7 @@ The library uses a **two-phase execution model** for database operations:
 1. **Transform Phase** - Modifies data before validation (column rules, custom extensions)
 2. **Validate Phase** - Checks data without modifying it (uniqueness constraints)
 
-The main entry point is `verifyConfig()` which creates type-safe `insert`, `patch`, `dangerouslyInsert` and `dangerouslyPatch` functions.
+The main entry point is `verifyConfig()` which creates type-safe `insert`, `patch`, `replace`, `dangerouslyInsert`, `dangerouslyPatch` and `dangerouslyReplace` functions.
 
 Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUMN_RULE_ERROR`) that names the rule and the escape hatch.
 
@@ -47,7 +47,7 @@ Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUM
 The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` is a demo app.
 
 - **`src/core/`** - Everything the package ships
-  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `dangerouslyInsert`, `dangerouslyPatch`, `verify`, `config`
+  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `replace`, the three `dangerously*` methods, `verify`, `config`
   - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
   - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
   - `types.ts` - TypeScript types and type extraction helpers
@@ -61,13 +61,14 @@ The test files in `src/core/` and `src/plugins/` test the built-ins through `ver
 
 - `insert()`: column rules → custom `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.insert`
 - `patch()`: column rules → `extensions` → frozen check (an extension can't set a frozen column) → `uniqueRow` → `uniqueColumn` → `ctx.db.patch(tableName, id, value)`
-- `dangerouslyInsert()` / `dangerouslyPatch()`: the same, with `managedByConfigOnly` and `frozen` lifted
+- `replace()`: load the stored doc → column rules (frozen columns carried over) → `extensions` → frozen check (compares values) → `uniqueRow` → `uniqueColumn` → `ctx.db.replace(tableName, id, value)`
+- `dangerouslyInsert()` / `dangerouslyPatch()` / `dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
 
-Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
+Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. `replace` takes insert's input, fills values like insert, rewrites managed columns like patch, and carries frozen columns over from the stored doc (their `value` never runs again). Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
 
 Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch only the patched row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through.
 
-Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation, patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
+Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation: "insert" | "patch" | "replace", patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
 
 Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, id, value)`); the id-only forms are kept by Convex only for backwards compatibility.
 
@@ -75,7 +76,7 @@ Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, i
 
 The library uses conditional types to modify input types based on configuration:
 - `MakeOptional<T, K>` - Makes keys K optional in T
-- `InsertInput` / `PatchInput` / `DangerousInsertInput` / `DangerousPatchInput` - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`. They distribute over union tables.
+- `InsertInput` / `PatchInput` / `ReplaceInput` and their `Dangerous*` versions - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`. They distribute over union tables.
 - Blocked columns stay in the input type as `ManagedColumnBlocked` / `FrozenColumnBlocked` (object types no value fits), not removed, so forwarded objects and spreads are type errors too
 - `ValidateVerifyConfig` checks the config exactly (unknown tables, columns and rule keys are errors) and types `extensions`
 

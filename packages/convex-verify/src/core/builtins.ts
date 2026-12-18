@@ -32,16 +32,26 @@ type AnyRule = {
 
 type ColumnsLike = Record<string, Record<string, AnyRule | undefined> | undefined>;
 
+export type WriteOperation = 'insert' | 'patch' | 'replace';
+
 /** How a write treats the column rules. */
 export type ColumnRulesMode = {
-	operation: 'insert' | 'patch';
+	operation: WriteOperation;
 	/**
-	 * `dangerouslyInsert` / `dangerouslyPatch`: write exactly what was passed.
-	 * Lifts `managedByConfigOnly` and `frozen`; a column left out still gets
-	 * its value.
+	 * `dangerouslyInsert` / `dangerouslyPatch` / `dangerouslyReplace`: write
+	 * exactly what was passed. Lifts `managedByConfigOnly` and `frozen`; a
+	 * column left out still gets its value.
 	 */
 	dangerously: boolean;
+	/** Replace only: the stored document, so frozen columns can be carried over. */
+	current?: Record<string, unknown> | null;
 };
+
+const dangerousMethod = {
+	insert: 'dangerouslyInsert()',
+	patch: 'dangerouslyPatch()',
+	replace: 'dangerouslyReplace()',
+} as const;
 
 const columnRuleError = (column: string, message: string): never => {
 	throw new ConvexError({
@@ -51,20 +61,24 @@ const columnRuleError = (column: string, message: string): never => {
 	});
 };
 
-const frozenError = (column: string, by: 'caller' | 'extension') =>
+const frozenError = (
+	column: string,
+	by: 'caller' | 'extension',
+	operation: 'patch' | 'replace' = 'patch',
+) =>
 	columnRuleError(
 		column,
 		by === 'caller'
-			? `"${column}" is frozen: it can't change after insert. Use dangerouslyPatch() to change it.`
-			: `"${column}" is frozen: it can't change after insert, but an extension set it during a patch. Use dangerouslyPatch() to change it.`,
+			? `"${column}" is frozen: it can't change after insert. ${
+					operation === 'replace' ? 'replace() keeps its stored value, so leave it out. ' : ''
+				}Use ${dangerousMethod[operation]} to change it.`
+			: `"${column}" is frozen: it can't change after insert, but an extension ${operation === 'replace' ? 'changed' : 'set'} it during a ${operation}. Use ${dangerousMethod[operation]} to change it.`,
 	);
 
-const managedError = (column: string, operation: 'insert' | 'patch') =>
+const managedError = (column: string, operation: WriteOperation) =>
 	columnRuleError(
 		column,
-		`"${column}" is managedByConfigOnly: only the config writes it, so the caller can't pass it. Use ${
-			operation === 'insert' ? 'dangerouslyInsert()' : 'dangerouslyPatch()'
-		} to set it.`,
+		`"${column}" is managedByConfigOnly: only the config writes it, so the caller can't pass it. Use ${dangerousMethod[operation]} to set it.`,
 	);
 
 /**
@@ -125,6 +139,50 @@ export const applyColumnRules = async (
 			continue;
 		}
 
+		if (mode.operation === 'replace') {
+			// replace writes a whole document, so it takes the same input as insert:
+			// `undefined` means "not given".
+			const given = result[column] !== undefined;
+
+			if (rule.frozen) {
+				if (given && !mode.dangerously) {
+					frozenError(column, 'caller', 'replace');
+				}
+				// A frozen column keeps its stored value; its `value` never runs again.
+				// dangerouslyReplace can pass `undefined` on purpose to remove it.
+				const removeOnPurpose = mode.dangerously && column in result && !given;
+				if (!given && !removeOnPurpose) {
+					if (mode.current && column in mode.current) {
+						result[column] = mode.current[column];
+					} else {
+						delete result[column];
+					}
+				}
+				if (removeOnPurpose) {
+					delete result[column];
+				}
+				continue;
+			}
+
+			if (rule.managedByConfigOnly) {
+				if (given && !mode.dangerously) {
+					managedError(column, 'replace');
+				}
+				if (mode.dangerously && column in result && !given) {
+					// Removed on purpose.
+					delete result[column];
+					continue;
+				}
+			}
+
+			const useValue =
+				'value' in rule && (!given || (rule.managedByConfigOnly === true && !mode.dangerously));
+			if (useValue) {
+				result[column] = await resolveValue(column, rule.value, ctx);
+			}
+			continue;
+		}
+
 		if (mode.operation === 'insert') {
 			// On insert, `undefined` means "not given", as with a default parameter.
 			const given = result[column] !== undefined;
@@ -173,6 +231,56 @@ export const assertNoFrozenColumns = (
 			frozenError(column, 'extension');
 		}
 	}
+};
+
+/**
+ * Throws when an extension changed a frozen column during a normal replace.
+ * A replace always carries frozen columns over, so this compares the values
+ * instead of looking for the key.
+ */
+export const assertFrozenColumnsUnchanged = (
+	config: ColumnsLike,
+	tableName: string,
+	before: Record<string, unknown>,
+	after: Record<string, unknown>,
+) => {
+	for (const [column, rule] of Object.entries(config[tableName] ?? {})) {
+		if (rule?.frozen && !sameConvexValue(before[column], after[column])) {
+			frozenError(column, 'extension', 'replace');
+		}
+	}
+};
+
+/** Deep equality for Convex values: primitives, bigint, bytes, arrays and objects. */
+const sameConvexValue = (a: unknown, b: unknown): boolean => {
+	if (Object.is(a, b)) {
+		return true;
+	}
+	if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
+		if (a.byteLength !== b.byteLength) return false;
+		const x = new Uint8Array(a);
+		const y = new Uint8Array(b);
+		return x.every((byte, i) => byte === y[i]);
+	}
+	if (Array.isArray(a) && Array.isArray(b)) {
+		return a.length === b.length && a.every((item, i) => sameConvexValue(item, b[i]));
+	}
+	if (
+		typeof a === 'object' &&
+		typeof b === 'object' &&
+		a !== null &&
+		b !== null &&
+		!Array.isArray(a) &&
+		!Array.isArray(b)
+	) {
+		const aKeys = Object.keys(a).filter((k) => (a as any)[k] !== undefined);
+		const bKeys = Object.keys(b).filter((k) => (b as any)[k] !== undefined);
+		return (
+			aKeys.length === bKeys.length &&
+			aKeys.every((k) => sameConvexValue((a as any)[k], (b as any)[k]))
+		);
+	}
+	return false;
 };
 
 export const buildColumnsVerifier = <
@@ -266,9 +374,9 @@ const findConflict = async ({
  * row is; on patch only the patched row is, matched by its `_id`.
  */
 const sameDocumentMatcher =
-	(operation: 'insert' | 'patch', patchId: string | undefined) =>
+	(operation: WriteOperation, patchId: string | undefined) =>
 	(doc: AnyDoc) =>
-		operation === 'patch' && patchId !== undefined && doc._id === patchId;
+		operation !== 'insert' && patchId !== undefined && doc._id === patchId;
 
 const parseUniqueVerifyArgs = (args: any[]) =>
 	args.length === 3
@@ -307,7 +415,7 @@ export const buildUniqueRowVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch') {
+		if (operation !== 'insert') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
@@ -424,7 +532,7 @@ export const buildUniqueColumnVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch') {
+		if (operation !== 'insert') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
