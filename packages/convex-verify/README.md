@@ -133,8 +133,7 @@ What `wrapDb(ctx)` returns, and so what a handler gets from a mutation in `./fun
 | `ctx.db.insert` / `patch` / `replace`        | Writes through the rules: column rules, then extensions, then uniqueness checks                   |
 | `ctx.db.delete`                              | Convex's delete; checks that the id belongs to the named table                                    |
 | `ctx.db.get` / `query` / `normalizeId` / `system` | Convex's own reads                                                                           |
-| `ctx.dangerouslyInsert` / `Patch` / `Replace` | Escape hatch: may also set `managedByConfigOnly` and `frozen` columns. Everything else still runs |
-| `ctx.unverifiedInsert` / `Patch` / `Replace`  | Escape hatch: Convex's own write, with convex-verify skipped entirely                            |
+| `ctx.dangerouslyInsert` / `Patch` / `Replace` | Escape hatch: may also set `managedByConfigOnly` and `frozen` columns. Everything else still runs. With `{ skipAllRules: true }`, Convex's own write: convex-verify is skipped entirely |
 
 - **Writes take the table name.** `ctx.db.patch("posts", id, value)`; the old id-only forms are refused.
 - **The escape hatches are on `ctx`, not `ctx.db`,** because db wrappers such as Triggers rebuild `ctx.db` with only Convex's methods. They write through `ctx.db`, so Triggers see them. Call them as methods of `ctx`, not destructured. See [Escape hatches](#escape-hatches).
@@ -196,12 +195,7 @@ These rules keep mutations on the verified ctx, and make each escape hatch carry
 			...["dangerouslyInsert", "dangerouslyPatch", "dangerouslyReplace"].map((property) => ({
 				object: "ctx",
 				property,
-				message: "Escape hatch: it skips managedByConfigOnly and frozen. Add an eslint-disable comment with the reason.",
-			})),
-			...["unverifiedInsert", "unverifiedPatch", "unverifiedReplace"].map((property) => ({
-				object: "ctx",
-				property,
-				message: "Escape hatch: it skips convex-verify entirely. Add an eslint-disable comment with the reason.",
+				message: "Escape hatch: it skips managedByConfigOnly and frozen, or every rule with { skipAllRules: true }. Add an eslint-disable comment with the reason.",
 			})),
 		],
 	},
@@ -296,9 +290,9 @@ A plain `value` function only runs when the caller left the column out, so its r
 
 ### Escape hatches
 
-Two kinds, both on the verified `ctx`. Both write through `ctx.db`, so Triggers still see them.
+`ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()` are on the verified `ctx`. They write through `ctx.db`, so Triggers still see them.
 
-**`ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()`** let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` and `dangerouslyReplace()` still rewrite `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it. `dangerouslyReplace()` keeps a frozen column you leave out; pass it as `undefined` to remove it.
+**By default** they let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` and `dangerouslyReplace()` still rewrite `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it. `dangerouslyReplace()` keeps a frozen column you leave out; pass it as `undefined` to remove it.
 
 ```ts
 // Import a post and keep its original author and timestamp.
@@ -312,17 +306,17 @@ const { _id, _creationTime, ...saved } = backup;
 await ctx.dangerouslyReplace("posts", id, saved);
 ```
 
-**`ctx.unverifiedInsert()`, `ctx.unverifiedPatch()` and `ctx.unverifiedReplace()`** skip convex-verify entirely: no column rules, no extensions, no uniqueness checks. They take Convex's own input types, so nothing is filled in and every required column must be passed. Only Convex's schema validation and your Triggers still apply.
+**With `{ skipAllRules: true }`** they skip convex-verify entirely: no column rules, no extensions, no uniqueness checks. They take Convex's own input types, so nothing is filled in and every required column must be passed. Only Convex's schema validation and your Triggers still apply. Use it for maintenance code the rules get in the way of: a cron or migration has no signed-in user for a value function or an ownership check to read, and shouldn't bump `updatedAt` on every row it touches.
 
 ```ts
 // Backfill views on old posts without bumping updatedAt.
-await ctx.unverifiedPatch("posts", post._id, { views: 0 });
+await ctx.dangerouslyPatch("posts", post._id, { views: 0 }, { skipAllRules: true });
 ```
 
-| You want to…                                                     | Use                       |
-| ---------------------------------------------------------------- | ------------------------- |
-| Set a protected column, but keep values, extensions and uniqueness | `ctx.dangerously*()`     |
-| Write exactly what you pass, as if convex-verify weren't there   | `ctx.unverified*()`       |
+| You want to…                                                       | Use                                     |
+| ------------------------------------------------------------------ | --------------------------------------- |
+| Set a protected column, but keep values, extensions and uniqueness | `ctx.dangerouslyPatch(table, id, value)` |
+| Write exactly what you pass, as if convex-verify weren't there     | `ctx.dangerouslyPatch(table, id, value, { skipAllRules: true })` |
 
 Use them for rare, deliberate exceptions: seeding, imports, migrations, restoring backups, admin fixes. A product feature that routinely changes a frozen column is a sign the column shouldn't be frozen.
 
@@ -449,7 +443,7 @@ Behaviour changes to check:
 - **A patch throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`. Code that relied on the stripping should stop sending the column, or use `ctx.dangerouslyPatch()`. TypeScript flags these calls, forwarded objects included.
 - **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
-- **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author), `ctx.db.replace` through the rules, and the escape hatches `ctx.dangerouslyInsert()` / `ctx.dangerouslyReplace()` and `ctx.unverified*()`. In 1.x a `ctx.db.replace` skipped every rule. Extensions now also get `operation: "replace"`, with the whole document as `data`.
+- **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author), `ctx.db.replace` through the rules, and the escape hatches `ctx.dangerouslyInsert()` / `ctx.dangerouslyReplace()`, with `{ skipAllRules: true }` to skip every rule. In 1.x a `ctx.db.replace` skipped every rule. Extensions now also get `operation: "replace"`, with the whole document as `data`.
 
 Uniqueness fixes that can refuse writes that 1.x allowed:
 
@@ -497,7 +491,7 @@ Custom extensions always run before built-in uniqueness checks.
 - `ctx.db.patch`: column rules → custom `extensions` → frozen check → `uniqueRow` → `uniqueColumn`
 - `ctx.db.replace`: column rules (frozen columns carried over) → custom `extensions` → frozen check → `uniqueRow` → `uniqueColumn`
 - `ctx.dangerouslyInsert()` / `ctx.dangerouslyPatch()` / `ctx.dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
-- `ctx.unverifiedInsert()` / `ctx.unverifiedPatch()` / `ctx.unverifiedReplace()`: none of it
+- The same with `{ skipAllRules: true }`: none of it
 
 Column rules are a preprocessing step, not an entry in the custom `extensions` array.
 

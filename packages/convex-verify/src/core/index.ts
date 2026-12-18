@@ -71,6 +71,7 @@ export type {
 	VerifiedCtx,
 	VerifiedDatabaseWriter,
 	VerifiedEscapeHatches,
+	DangerousWriteOptions,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
 	VerifyInsertInput,

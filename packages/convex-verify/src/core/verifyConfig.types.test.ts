@@ -446,13 +446,18 @@ function assertForwardedObjectsAreChecked(
 	void wrapDb(ctx).dangerouslyInsert('posts', args);
 	void wrapDb(ctx).dangerouslyPatch('posts', postId, args);
 
-	// The unverified methods take Convex's own input: no column is blocked, and
-	// no value is filled in, so every required column must be passed.
-	void wrapDb(ctx).unverifiedInsert('posts', args);
-	void wrapDb(ctx).unverifiedPatch('posts', postId, args);
-	void wrapDb(ctx).unverifiedReplace('posts', postId, args);
-	// @ts-expect-error authorId is required: unverifiedInsert fills nothing in
-	void wrapDb(ctx).unverifiedInsert('posts', rest);
+	// With { skipAllRules: true } they take Convex's own input: no column is
+	// blocked, and no value is filled in, so every required column must be passed.
+	const skipAllRules = { skipAllRules: true } as const;
+	void wrapDb(ctx).dangerouslyInsert('posts', args, skipAllRules);
+	void wrapDb(ctx).dangerouslyPatch('posts', postId, args, skipAllRules);
+	void wrapDb(ctx).dangerouslyReplace('posts', postId, args, skipAllRules);
+	// Without the flag, a column with a value may be left out...
+	void wrapDb(ctx).dangerouslyInsert('posts', { title: 'x', slug: 'x', orgId: 'o' });
+	// @ts-expect-error ...but with it, authorId is required: nothing is filled in
+	void wrapDb(ctx).dangerouslyInsert('posts', { title: 'x', slug: 'x', orgId: 'o' }, skipAllRules);
+	// @ts-expect-error the flag is skipAllRules: true, not false
+	void wrapDb(ctx).dangerouslyInsert('posts', args, { skipAllRules: false });
 }
 
 void assertForwardedObjectsAreChecked;

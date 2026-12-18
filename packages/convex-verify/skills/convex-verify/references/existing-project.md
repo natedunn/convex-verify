@@ -24,7 +24,7 @@ For each table, list:
 - whether it's product code or a one-off path (seed, import, migration, admin);
 - which columns it sets.
 
-That list tells you which rules each table can take, and which call sites need `ctx.dangerously*` or `ctx.unverified*`.
+That list tells you which rules each table can take, and which call sites need `ctx.dangerously*`, with or without `{ skipAllRules: true }`.
 
 ## 2. Install, wrap `ctx.db`, and start with an empty config
 
@@ -114,7 +114,7 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
 `value` only fills new inserts. It never backfills existing documents.
 
 - **The column is already in the schema and every document has it:** add the `value`. Callers may now leave the column out.
-- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `ctx.dangerouslyPatch`, since `ctx.db.patch` refuses those columns. `ctx.dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history. To write exactly the backfilled column and nothing else, use `ctx.unverifiedPatch`.
+- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `ctx.dangerouslyPatch`, since `ctx.db.patch` refuses those columns. `ctx.dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history. To write exactly the backfilled column and nothing else, pass `{ skipAllRules: true }` as the last argument.
 
 ### `managedByConfigOnly`
 
@@ -132,6 +132,6 @@ TypeScript lists every patch that passes the column, including objects forwarded
 
 ## 4. Lock it in
 
-- Every mutation comes from `./functions`: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`. Every `ctx.unverified*` call has a comment that says why. Add the ESLint rules from the README's "ESLint" section to keep it that way.
+- Every mutation comes from `./functions`: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`. Every `ctx.dangerously*` call has a comment that says why. Add the ESLint rules from the README's "ESLint" section to keep it that way.
 - Add a test per rule, as in [new-project.md](new-project.md#test-it). For uniqueness, also test that a row which is already a duplicate can still be patched on fields outside the index.
 - Clients that showed errors from your own checks may now get `ConvexError` codes from convex-verify instead. See [SKILL.md](../SKILL.md#errors).

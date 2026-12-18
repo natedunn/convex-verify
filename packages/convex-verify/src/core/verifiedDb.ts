@@ -1,19 +1,21 @@
 /**
  * Runtime pieces of the verified db (`wrapDb`): the table-name check and the
- * `ctx.dangerously*` and `ctx.unverified*` escape hatches.
+ * `ctx.dangerously*` escape hatches.
  *
  * The escape hatches write through `this.db`, the outermost `ctx.db`, so db
  * wrappers around convex-verify (convex-helpers Triggers) still see the write.
  * They pass a copy of the value, marked in a private WeakSet; the verified db
- * reads the mark. A `dangerously` mark lifts `managedByConfigOnly` and
- * `frozen` for that one write; an `unverified` mark writes the value straight
- * through, with no rules, extensions or uniqueness checks. Nothing else can
- * add a mark. A wrapper that copies the value drops the mark, and the write
- * then goes through the rules instead of skipping them.
+ * reads the mark. By default the mark lifts `managedByConfigOnly` and `frozen`
+ * for that one write. With `{ skipAllRules: true }` it writes the value
+ * straight through, with no rules, extensions or uniqueness checks. Nothing
+ * else can add a mark. A wrapper that copies the value drops the mark, and
+ * the write then goes through the rules instead of skipping them.
  */
 
+import type { DangerousWriteOptions } from './types';
+
 const dangerousValues = new WeakSet<object>();
-const unverifiedValues = new WeakSet<object>();
+const skipAllRulesValues = new WeakSet<object>();
 
 const markedCopy = (value: unknown, marks: WeakSet<object>): Record<string, unknown> => {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -27,8 +29,16 @@ const markedCopy = (value: unknown, marks: WeakSet<object>): Record<string, unkn
 export const isMarkedDangerous = (value: unknown): boolean =>
 	typeof value === 'object' && value !== null && dangerousValues.has(value);
 
-export const isMarkedUnverified = (value: unknown): boolean =>
-	typeof value === 'object' && value !== null && unverifiedValues.has(value);
+export const isMarkedSkipAllRules = (value: unknown): boolean =>
+	typeof value === 'object' && value !== null && skipAllRulesValues.has(value);
+
+const marked = (value: unknown, options: unknown) =>
+	markedCopy(
+		value,
+		(options as Partial<DangerousWriteOptions> | undefined)?.skipAllRules === true
+			? skipAllRulesValues
+			: dangerousValues,
+	);
 
 const examples = {
 	insert: 'ctx.db.insert("posts", value)',
@@ -76,36 +86,24 @@ const dbOf = (self: unknown, method: string): CtxWithDb['db'] => {
 
 /**
  * Added to the ctx `wrapDb` returns. Each writes exactly what you pass,
- * through `ctx.db`:
- * - `dangerously*` lift `managedByConfigOnly` and `frozen` for that write;
- *   extensions and uniqueness checks still run.
- * - `unverified*` skip convex-verify: Convex's own write, nothing else.
+ * through `ctx.db`. By default `managedByConfigOnly` and `frozen` are lifted
+ * for that write, and extensions and uniqueness checks still run. With
+ * `{ skipAllRules: true }`, convex-verify is skipped entirely.
  */
 export const escapeHatches = {
-	dangerouslyInsert(this: unknown, tableName: string, value: unknown) {
-		return dbOf(this, 'dangerouslyInsert').insert(tableName, markedCopy(value, dangerousValues));
+	dangerouslyInsert(this: unknown, tableName: string, value: unknown, options?: unknown) {
+		return dbOf(this, 'dangerouslyInsert').insert(tableName, marked(value, options));
 	},
-	dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'dangerouslyPatch').patch(tableName, id, markedCopy(value, dangerousValues));
+	dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown, options?: unknown) {
+		return dbOf(this, 'dangerouslyPatch').patch(tableName, id, marked(value, options));
 	},
-	dangerouslyReplace(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'dangerouslyReplace').replace(
-			tableName,
-			id,
-			markedCopy(value, dangerousValues),
-		);
-	},
-	unverifiedInsert(this: unknown, tableName: string, value: unknown) {
-		return dbOf(this, 'unverifiedInsert').insert(tableName, markedCopy(value, unverifiedValues));
-	},
-	unverifiedPatch(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'unverifiedPatch').patch(tableName, id, markedCopy(value, unverifiedValues));
-	},
-	unverifiedReplace(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'unverifiedReplace').replace(
-			tableName,
-			id,
-			markedCopy(value, unverifiedValues),
-		);
+	dangerouslyReplace(
+		this: unknown,
+		tableName: string,
+		id: unknown,
+		value: unknown,
+		options?: unknown,
+	) {
+		return dbOf(this, 'dangerouslyReplace').replace(tableName, id, marked(value, options));
 	},
 };

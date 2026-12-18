@@ -99,7 +99,7 @@ A plugin that ran on every table needs a `tableName` check now, because `input.d
 | `insert(ctx, "posts", data, { onFail })` | `ctx.db.insert("posts", data)` in a `try`; read the conflict from the `ConvexError`'s `data` (`existingId` and the column or columns) |
 | `ctx.db.patch(id, data)` (id only) | `ctx.db.patch("posts", id, data)`: the verified `ctx.db` refuses the id-only forms |
 
-Direct `ctx.db` writes that used to bypass the helpers now go through the rules too. If one of them must keep skipping convex-verify (a migration, say), change it to `ctx.unverifiedInsert` / `ctx.unverifiedPatch` / `ctx.unverifiedReplace` with a comment that says why.
+Direct `ctx.db` writes that used to bypass the helpers now go through the rules too. If one of them must keep skipping convex-verify (a migration, say), change it to `ctx.dangerouslyInsert` / `ctx.dangerouslyPatch` / `ctx.dangerouslyReplace` with `{ skipAllRules: true }` as the last argument, and a comment that says why.
 
 ## 4. Run the typecheck and fix what it reports
 

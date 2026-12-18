@@ -178,7 +178,7 @@ describe("wrapDb: ctx.dangerously*", () => {
 	});
 });
 
-describe("wrapDb: ctx.unverified*", () => {
+describe("wrapDb: ctx.dangerously* with { skipAllRules: true }", () => {
 	it("writes exactly what you pass, with no rules, extensions or uniqueness checks", async () => {
 		const t = setup();
 		let extensionRuns = 0;
@@ -200,28 +200,27 @@ describe("wrapDb: ctx.unverified*", () => {
 
 		await t.run(async (rawCtx) => {
 			const ctx = wrapDb(rawCtx);
-			const id = await ctx.unverifiedInsert("posts", {
-				title: "Raw",
-				slug: "raw",
-				authorId: "a",
-				orgId: "o1",
-				updatedAt: 42,
-			});
+			const skipAllRules = { skipAllRules: true } as const;
+			const id = await ctx.dangerouslyInsert(
+				"posts",
+				{ title: "Raw", slug: "raw", authorId: "a", orgId: "o1", updatedAt: 42 },
+				skipAllRules,
+			);
 			// No status filled in, and updatedAt kept as passed.
 			const inserted = await ctx.db.get("posts", id);
 			expect(inserted?.status).toBeUndefined();
 			expect(inserted?.updatedAt).toBe(42);
 
-			await ctx.unverifiedPatch("posts", id, { orgId: "o2" });
+			await ctx.dangerouslyPatch("posts", id, { orgId: "o2" }, skipAllRules);
 			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o2", updatedAt: 42 });
 
-			await ctx.unverifiedReplace("posts", id, { title: "Replaced", slug: "raw", authorId: "a" });
+			await ctx.dangerouslyReplace("posts", id, { title: "Replaced", slug: "raw", authorId: "a" }, skipAllRules);
 			const replaced = await ctx.db.get("posts", id);
 			expect(replaced?.orgId).toBeUndefined();
 			expect(replaced?.updatedAt).toBeUndefined();
 
-			await ctx.unverifiedInsert("users", { email: "a@x.com", username: "a" });
-			await ctx.unverifiedInsert("users", { email: "a@x.com", username: "b" });
+			await ctx.dangerouslyInsert("users", { email: "a@x.com", username: "a" }, skipAllRules);
+			await ctx.dangerouslyInsert("users", { email: "a@x.com", username: "b" }, skipAllRules);
 			const users = await ctx.db.query("users").collect();
 			expect(users).toHaveLength(2);
 
@@ -239,10 +238,10 @@ describe("wrapDb: ctx.unverified*", () => {
 		const { wrapDb } = postRules();
 
 		await t.run(async (rawCtx) => {
-			const { unverifiedInsert } = wrapDb(rawCtx);
+			const { dangerouslyInsert } = wrapDb(rawCtx);
 			const error = await errorOf(
 				Promise.resolve().then(() =>
-					unverifiedInsert("users", { email: "a@x.com", username: "a" }),
+					dangerouslyInsert("users", { email: "a@x.com", username: "a" }, { skipAllRules: true }),
 				),
 			);
 			expect(error?.message).toContain("as a method of ctx");
@@ -288,9 +287,9 @@ describe("wrapDb inside a custom mutation, with Triggers outside", () => {
 		});
 	});
 
-	it("runs triggers for unverified writes", async () => {
+	it("runs triggers for writes that skip all rules", async () => {
 		const t = setup();
-		const id = (await t.mutation(fn("importPostUnverified"), {
+		const id = (await t.mutation(fn("importPostSkippingAllRules"), {
 			title: "Raw",
 			slug: "raw",
 			orgId: "o1",

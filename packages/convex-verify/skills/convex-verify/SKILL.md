@@ -79,14 +79,14 @@ Order: column rules → `extensions` → (patch, replace: frozen check) → `uni
 
 ## Escape hatches
 
-Both kinds are methods on `ctx`, not `ctx.db`. Call them as `ctx.method(...)`, never destructured. They write through `ctx.db`, so Triggers still run.
+`ctx.dangerouslyInsert`, `ctx.dangerouslyPatch` and `ctx.dangerouslyReplace` are methods on `ctx`, not `ctx.db`. Call them as `ctx.method(...)`, never destructured. They write through `ctx.db`, so Triggers still run.
 
-| | What it skips | Use it for |
+| Call | What it skips | Use it for |
 | --- | --- | --- |
-| `ctx.dangerouslyInsert/Patch/Replace(table, ...)` | Only `managedByConfigOnly` and `frozen`. Values, extensions and uniqueness checks still run. | Seeds, imports, restoring a backup, admin fixes |
-| `ctx.unverifiedInsert/Patch/Replace(table, ...)` | All of convex-verify: Convex's own write, with Convex's own input types | Migrations and backfills that must write exactly what they pass |
+| `ctx.dangerouslyPatch("posts", id, value)` | Only `managedByConfigOnly` and `frozen`. Values, extensions and uniqueness checks still run. | Seeds, imports, restoring a backup, admin fixes |
+| `ctx.dangerouslyPatch("posts", id, value, { skipAllRules: true })` | All of convex-verify: Convex's own write, with Convex's own input types | Crons, migrations and backfills: no signed-in user for the rules to read, and no `updatedAt` bump wanted |
 
-A managed column you leave out is still written from its `value`, on `dangerouslyPatch` and `dangerouslyReplace` too (unless it's frozen): pass the stored value to keep it. `dangerouslyReplace` keeps a frozen column you leave out; pass `undefined` to remove it. `unverified*` fills nothing in, so `unverifiedInsert` needs every required column.
+Without the flag, a managed column you leave out is still written from its `value`, on `dangerouslyPatch` and `dangerouslyReplace` too (unless it's frozen): pass the stored value to keep it. `dangerouslyReplace` keeps a frozen column you leave out; pass `undefined` to remove it. With `{ skipAllRules: true }` nothing is filled in, so `dangerouslyInsert` needs every required column.
 
 ## With Triggers
 
@@ -124,7 +124,7 @@ Keep the order: `triggers.wrapDB(wrapDb(ctx))`. If you swap it, writes made insi
 ## Hard rules
 
 1. **Route every write to a configured table through a wrapped `ctx`:** `ctx.db` in a mutation from `./functions`. A raw `mutation` from `./_generated/server`, or any unwrapped `ctx.db`, skips the rules. Never import `mutation`, `internalMutation` or `MutationCtx` from `./_generated/server` outside `convex/functions.ts`.
-2. **Never work around a convex-verify type error with a cast.** If TypeScript says a value `is not assignable to type 'ManagedColumnBlocked'` or `'FrozenColumnBlocked'`, a column rule blocked that column. This also applies when it's inside a forwarded object or a spread. The runtime refuses it anyway, with `COLUMN_RULE_ERROR`. Remove the column from the call. If the write really must set it (seeding, an import, a migration, restoring a backup, an admin fix), use `ctx.dangerouslyInsert`, `ctx.dangerouslyPatch` or `ctx.dangerouslyReplace`, with a comment that says why. Reach for `ctx.unverified*` only when the write must skip convex-verify entirely, such as a migration. If product code routinely needs to change a frozen column, the column shouldn't be frozen: ask the user.
+2. **Never work around a convex-verify type error with a cast.** If TypeScript says a value `is not assignable to type 'ManagedColumnBlocked'` or `'FrozenColumnBlocked'`, a column rule blocked that column. This also applies when it's inside a forwarded object or a spread. The runtime refuses it anyway, with `COLUMN_RULE_ERROR`. Remove the column from the call. If the write really must set it (seeding, an import, a migration, restoring a backup, an admin fix), use `ctx.dangerouslyInsert`, `ctx.dangerouslyPatch` or `ctx.dangerouslyReplace`, with a comment that says why. Add `{ skipAllRules: true }` only when the write must skip convex-verify entirely, such as a migration. If product code routinely needs to change a frozen column, the column shouldn't be frozen: ask the user.
 3. **Don't send a blocked column as `undefined` either.** TypeScript allows a literal `undefined` on an optional key, but `ctx.db.patch` refuses a frozen column even as `undefined`, because that would remove the field. Leave the key out.
 4. **`value` never backfills.** It fills new inserts only. Existing documents keep what they have, and the schema validator still applies to them.
 5. **Uniqueness needs an index in the schema first.** `uniqueColumn` takes one-field indexes; `uniqueRow` takes indexes with two or more fields. The checked fields are read from the index definition, not its name. Unknown index names are type errors. A `uniqueColumn` entry is just the index name. On a patch or replace, only the written row is the same document; every other row with the same values conflicts, and there is no option to change that (1.x's `identifiers` is gone).
@@ -150,5 +150,5 @@ On the client, check `error instanceof ConvexError && error.data.code === "..."`
 ## Before you say it's done
 
 - The project's typecheck passes, and you added no `as any` or other casts to get past convex-verify's types.
-- No unchecked writes remain on configured tables: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`, and every `ctx.unverified*` call has a comment that says why.
+- No unchecked writes remain on configured tables: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`, and every `ctx.dangerously*` call has a comment that says why.
 - There's a test for each rule you added: a duplicate is refused, a frozen column can't be patched, a value is filled. `convex-test` runs the real mutations, as shown in [the new project guide](references/new-project.md#test-it).

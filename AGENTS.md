@@ -38,7 +38,7 @@ The library uses a **two-phase execution model** for database operations:
 1. **Transform Phase** - Modifies data before validation (column rules, custom extensions)
 2. **Validate Phase** - Checks data without modifying it (uniqueness constraints)
 
-The main entry point is `verifyConfig()`, which returns `wrapDb`: it wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace` run the rules, and adds the escape hatches `ctx.dangerously*` and `ctx.unverified*`. There are no `insert(ctx, ...)` helpers: they were removed in 2.0 so there is one way to write.
+The main entry point is `verifyConfig()`, which returns `wrapDb`: it wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace` run the rules, and adds the escape hatches `ctx.dangerously*` (which take `{ skipAllRules: true }` to skip everything). There are no `insert(ctx, ...)` helpers: they were removed in 2.0 so there is one way to write.
 
 Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUMN_RULE_ERROR`) that names the rule and the escape hatch.
 
@@ -50,7 +50,7 @@ The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` i
   - `verifyConfig.ts` - Main factory: returns `wrapDb`, `verify`, `config`
   - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
   - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
-  - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the table-name check and the `ctx.dangerously*` / `ctx.unverified*` escape hatches
+  - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the table-name check and the `ctx.dangerously*` escape hatches
   - `types.ts` - TypeScript types and type extraction helpers
 
 - **`src/utils/`** - Shared utilities
@@ -64,13 +64,13 @@ The test files in `src/core/` and `src/plugins/` test the built-ins through `ver
 - `ctx.db.patch`: column rules → `extensions` → frozen check (an extension can't set a frozen column) → `uniqueRow` → `uniqueColumn` → inner `db.patch(tableName, id, value)`
 - `ctx.db.replace`: load the stored doc → column rules (frozen columns carried over) → `extensions` → frozen check (compares values) → `uniqueRow` → `uniqueColumn` → inner `db.replace(tableName, id, value)`
 - `ctx.dangerouslyInsert()` / `ctx.dangerouslyPatch()` / `ctx.dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
-- `ctx.unverifiedInsert()` / `ctx.unverifiedPatch()` / `ctx.unverifiedReplace()`: straight to the inner db, none of the above
+- the same with `{ skipAllRules: true }`: straight to the inner db, none of the above
 
 Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. `replace` takes insert's input, fills values like insert, rewrites managed columns like patch, and carries frozen columns over from the stored doc (their `value` never runs again). Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
 
 Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch and replace only the written row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through. A conflict's `ConvexError` data carries `tableName`, `index`, `column`/`columns` and `existingId` (`UniqueColumnConflict` / `UniqueRowConflict`); there is no `onFail` callback.
 
-Verified db: `wrapDb(ctx)` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, unverifiedInsert, unverifiedPatch, unverifiedReplace }`. Its `db` runs the pipeline above, writing through the original `ctx.db`; extensions and value functions get a ctx whose `db` is the verified one. Writes must name the table (id-only forms throw). The escape hatches call `this.db` (the outermost `ctx.db`, so Triggers still fire) with a copy of the value marked in one of two private WeakSets; the verified db lifts `managedByConfigOnly`/`frozen` for a `dangerously` mark and writes straight through for an `unverified` mark. A wrapper that copies the value drops the mark, so the write goes through the rules instead. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests; `convex-helpers` is a devDependency only.
+Verified db: `wrapDb(ctx)` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace }`. Its `db` runs the pipeline above, writing through the original `ctx.db`; extensions and value functions get a ctx whose `db` is the verified one. Writes must name the table (id-only forms throw). The escape hatches call `this.db` (the outermost `ctx.db`, so Triggers still fire) with a copy of the value marked in one of two private WeakSets; the verified db lifts `managedByConfigOnly`/`frozen` for a `dangerously` mark and writes straight through for a `skipAllRules` mark. The `skipAllRules` overloads take Convex's own input types. A wrapper that copies the value drops the mark, so the write goes through the rules instead. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests; `convex-helpers` is a devDependency only.
 
 Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation: "insert" | "patch" | "replace", patchId?, schema, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
 

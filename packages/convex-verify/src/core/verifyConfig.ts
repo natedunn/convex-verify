@@ -11,7 +11,7 @@ import {
 	buildUniqueRowVerifier,
 } from './builtins';
 import { runExtensions } from './plugin';
-import { escapeHatches, isMarkedDangerous, isMarkedUnverified, tableFormArgs } from './verifiedDb';
+import { escapeHatches, isMarkedDangerous, isMarkedSkipAllRules, tableFormArgs } from './verifiedDb';
 import {
 	ConfigRegistry,
 	MutationCtxForSchema,
@@ -213,11 +213,11 @@ export const verifyConfig = <
 	 * `triggers.wrapDB(wrapDb(ctx))`, so writes made inside triggers are checked too.
 	 *
 	 * Writes always take the table name; Convex's old id-only forms are refused.
-	 * The escape hatches live on `ctx`, not `ctx.db`, because db wrappers such as
-	 * Triggers rebuild `ctx.db` with only Convex's methods:
-	 * - `ctx.dangerouslyInsert/Patch/Replace()` lift `managedByConfigOnly` and
-	 *   `frozen`; extensions and uniqueness checks still run.
-	 * - `ctx.unverifiedInsert/Patch/Replace()` skip convex-verify entirely.
+	 * The escape hatches `ctx.dangerouslyInsert/Patch/Replace()` live on `ctx`,
+	 * not `ctx.db`, because db wrappers such as Triggers rebuild `ctx.db` with
+	 * only Convex's methods. They lift `managedByConfigOnly` and `frozen`, and
+	 * extensions and uniqueness checks still run. With `{ skipAllRules: true }`
+	 * they skip convex-verify entirely.
 	 */
 	const wrapDb = <Ctx extends { db: GenericDatabaseWriter<DataModel> }>(
 		ctx: Ctx,
@@ -232,7 +232,7 @@ export const verifyConfig = <
 			vars: inner.vars,
 			async insert(...args: unknown[]) {
 				const [tableName, value] = tableFormArgs('insert', args, 2);
-				if (isMarkedUnverified(value)) {
+				if (isMarkedSkipAllRules(value)) {
 					return await inner.insert(tableName as any, value as any);
 				}
 				return await writeInsert(
@@ -245,7 +245,7 @@ export const verifyConfig = <
 			},
 			async patch(...args: unknown[]) {
 				const [tableName, id, value] = tableFormArgs('patch', args, 3);
-				if (isMarkedUnverified(value)) {
+				if (isMarkedSkipAllRules(value)) {
 					return await inner.patch(tableName as any, id as any, value as any);
 				}
 				await writePatch(
@@ -259,7 +259,7 @@ export const verifyConfig = <
 			},
 			async replace(...args: unknown[]) {
 				const [tableName, id, value] = tableFormArgs('replace', args, 3);
-				if (isMarkedUnverified(value)) {
+				if (isMarkedSkipAllRules(value)) {
 					return await inner.replace(tableName as any, id as any, value as any);
 				}
 				await writeReplace(

@@ -595,18 +595,43 @@ type ConvexWriterCompatibility<DM extends GenericDataModel> = {
 };
 
 /**
+ * The last argument of the escape hatches. Pass `{ skipAllRules: true }` to
+ * skip everything convex-verify does for that write.
+ */
+export type DangerousWriteOptions = {
+	/**
+	 * Skip column rules, extensions and uniqueness checks: the value is written
+	 * as passed, like Convex's own `ctx.db` call, and typed like it. Triggers
+	 * still run.
+	 */
+	skipAllRules: true;
+};
+
+/**
  * The escape hatches on a verified ctx. Each writes exactly what you pass
- * through `ctx.db`, so Triggers still run. The `dangerously*` methods lift
+ * through `ctx.db`, so Triggers still run. By default they lift
  * `managedByConfigOnly` and `frozen` for that write, and extensions and
- * uniqueness checks still run. The `unverified*` methods skip convex-verify
- * entirely. Call them as methods of ctx (`ctx.dangerouslyPatch(...)`), not
- * detached.
+ * uniqueness checks still run. With `{ skipAllRules: true }` they skip
+ * convex-verify entirely. Call them as methods of ctx
+ * (`ctx.dangerouslyPatch(...)`), not detached.
  */
 export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
-	/** Inserts exactly what you pass, including `managedByConfigOnly` columns. */
+	/**
+	 * Inserts exactly what you pass, including `managedByConfigOnly` columns.
+	 * Columns you leave out still get their `value`.
+	 */
 	dangerouslyInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		value: DangerousInsertInput<S, VC, TN>,
+	): Promise<GenericId<TN>>;
+	/**
+	 * Convex's own insert, with every convex-verify rule skipped. Nothing is
+	 * filled in, so every required column must be passed. Triggers still run.
+	 */
+	dangerouslyInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		value: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+		options: DangerousWriteOptions,
 	): Promise<GenericId<TN>>;
 	/**
 	 * Patches exactly what you pass, including `frozen` and `managedByConfigOnly`
@@ -616,6 +641,16 @@ export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, bool
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
 		value: DangerousPatchInput<S, TN>,
+	): Promise<void>;
+	/**
+	 * Convex's own patch, with every convex-verify rule skipped: managed
+	 * columns such as `updatedAt` aren't rewritten. Triggers still run.
+	 */
+	dangerouslyPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: Partial<DocumentByName<DataModelForSchema<S>, TN>>,
+		options: DangerousWriteOptions,
 	): Promise<void>;
 	/**
 	 * Replaces with exactly what you pass, including `frozen` and
@@ -628,30 +663,14 @@ export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, bool
 		value: DangerousReplaceInput<S, VC, TN>,
 	): Promise<void>;
 	/**
-	 * Convex's own insert, with convex-verify skipped: no column rules,
-	 * extensions or uniqueness checks. Triggers still run.
+	 * Convex's own replace, with every convex-verify rule skipped: every field
+	 * you leave out is removed, frozen ones included. Triggers still run.
 	 */
-	unverifiedInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		tableName: TN,
-		value: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
-	): Promise<GenericId<TN>>;
-	/**
-	 * Convex's own patch, with convex-verify skipped: no column rules,
-	 * extensions or uniqueness checks. Triggers still run.
-	 */
-	unverifiedPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		tableName: TN,
-		id: GenericId<NonUnion<TN>>,
-		value: Partial<DocumentByName<DataModelForSchema<S>, TN>>,
-	): Promise<void>;
-	/**
-	 * Convex's own replace, with convex-verify skipped: no column rules,
-	 * extensions or uniqueness checks. Triggers still run.
-	 */
-	unverifiedReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+	dangerouslyReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
 		value: WithOptionalSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+		options: DangerousWriteOptions,
 	): Promise<void>;
 };
 
