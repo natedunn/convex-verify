@@ -86,6 +86,7 @@ A plugin that ran on every table needs a `tableName` check now, because `input.d
 - **`not assignable to type 'FrozenColumnBlocked'` on a `patch`:** the column is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, or pick the fields out of a forwarded object, and behaviour stays the same.
 - **`not assignable to type 'ManagedColumnBlocked'`:** the column is now `managedByConfigOnly`. Remove it.
 - **An index name rejected in `uniqueColumn`/`uniqueRow`:** see the uniqueness changes in step 4.
+- **`'identifiers' does not exist`, or a `{ index: ... }` entry rejected in `uniqueColumn`:** `identifiers` is removed. Delete it, and write a `uniqueColumn` entry as the plain index name (`"by_email"`). Then read the `identifiers` item in step 4.
 - **`editableColumn` / `requiredColumn` on `onFail` args:** removed. Column rules throw instead of reporting.
 
 Don't fix any of these with a cast.
@@ -108,7 +109,7 @@ Go through each item and fix or confirm it.
 - [ ] **Convex's `by_id` and `by_creation_time` indexes are rejected** in `uniqueRow` and `uniqueColumn`. Remove them: `_id` is already unique.
 - [ ] **`queryExistingWithNullish` (a `uniqueRow` option) now works.** In 1.x it did nothing. If it's set, missing and `null` values now count as equal, so writes that passed before may be refused.
 - [ ] **Rows that are already duplicates now raise a uniqueness error.** Patching an indexed field of such a row is refused until the duplicate is resolved.
-- [ ] **`uniqueColumn` insert no longer skips a conflict when custom `identifiers` match**, and `_id` is always one of the identifiers.
+- [ ] **`identifiers` is removed.** In 1.x a matching row counted as "the same document" when any listed field matched, on insert and on patch. So `identifiers: ["_id", "clerkId"]` let a second user row with the same email in if it had the same `clerkId`. In 2.x only the row being patched counts as the same document. Writes that relied on it now fail with a uniqueness error, and duplicates it let in show up in the audit query. If the code inserted with it to mean "this user may already exist", look the row up first (by `clerkId`, say), then patch it or insert a new one.
 
 **Patch ids**
 
@@ -122,10 +123,10 @@ Go through each item and fix or confirm it.
 ## 5. Verify
 
 ```bash
-rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|convex-verify/(plugins|transforms|configs)" convex/ src/
 ```
 
-That should return nothing. It covers the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
+That should return nothing. It covers the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
 
 - [ ] The typecheck passes with no casts added to the helpers' arguments.
 - [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).

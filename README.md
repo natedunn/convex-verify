@@ -341,6 +341,7 @@ Uniqueness fixes that can refuse writes that 1.x allowed:
 - **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce its first field, or nothing if its name didn't match that field.
 - **Convex's `by_id` and `by_creation_time` indexes are rejected** in both.
 - **`queryExistingWithNullish` (a `uniqueRow` option) works now.** In 1.x it did nothing.
+- **`identifiers` is removed.** In 1.x a row that matched any listed field counted as the same document, so a duplicate could get in (two users with one email, because they shared a `clerkId`). Now only the row being patched counts. Delete the option, and write `uniqueColumn` entries as plain index names.
 - **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
 - **`patch()` with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document. Direct `verify.uniqueRow` / `verify.uniqueColumn` calls check the id too.
 
