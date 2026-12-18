@@ -178,6 +178,78 @@ describe("wrapDb: ctx.dangerously*", () => {
 	});
 });
 
+describe("wrapDb: ctx.unverified*", () => {
+	it("writes exactly what you pass, with no rules, extensions or uniqueness checks", async () => {
+		const t = setup();
+		let extensionRuns = 0;
+		const countRuns = createExtension(schema, (input) => {
+			extensionRuns++;
+			return input.data;
+		});
+		const { wrapDb } = verifyConfig(schema, {
+			columns: {
+				posts: {
+					status: { value: "draft" },
+					orgId: { frozen: true },
+					updatedAt: { value: () => 1, managedByConfigOnly: true },
+				},
+			},
+			uniqueColumn: { users: ["by_email"] },
+			extensions: [countRuns],
+		});
+
+		await t.run(async (rawCtx) => {
+			const ctx = wrapDb(rawCtx);
+			const id = await ctx.unverifiedInsert("posts", {
+				title: "Raw",
+				slug: "raw",
+				authorId: "a",
+				orgId: "o1",
+				updatedAt: 42,
+			});
+			// No status filled in, and updatedAt kept as passed.
+			const inserted = await ctx.db.get("posts", id);
+			expect(inserted?.status).toBeUndefined();
+			expect(inserted?.updatedAt).toBe(42);
+
+			await ctx.unverifiedPatch("posts", id, { orgId: "o2" });
+			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o2", updatedAt: 42 });
+
+			await ctx.unverifiedReplace("posts", id, { title: "Replaced", slug: "raw", authorId: "a" });
+			const replaced = await ctx.db.get("posts", id);
+			expect(replaced?.orgId).toBeUndefined();
+			expect(replaced?.updatedAt).toBeUndefined();
+
+			await ctx.unverifiedInsert("users", { email: "a@x.com", username: "a" });
+			await ctx.unverifiedInsert("users", { email: "a@x.com", username: "b" });
+			const users = await ctx.db.query("users").collect();
+			expect(users).toHaveLength(2);
+
+			expect(extensionRuns).toBe(0);
+
+			// The next normal write is checked again.
+			const duplicate = await errorOf(ctx.db.insert("users", { email: "a@x.com", username: "c" }));
+			expect(duplicate?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+			expect(extensionRuns).toBe(1);
+		});
+	});
+
+	it("refuses to run detached from ctx", async () => {
+		const t = setup();
+		const { wrapDb } = postRules();
+
+		await t.run(async (rawCtx) => {
+			const { unverifiedInsert } = wrapDb(rawCtx);
+			const error = await errorOf(
+				Promise.resolve().then(() =>
+					unverifiedInsert("users", { email: "a@x.com", username: "a" }),
+				),
+			);
+			expect(error?.message).toContain("as a method of ctx");
+		});
+	});
+});
+
 describe("wrapDb inside a custom mutation, with Triggers outside", () => {
 	it("checks handler writes, and triggers see every write, the escape hatches included", async () => {
 		const t = setup();
@@ -213,6 +285,27 @@ describe("wrapDb inside a custom mutation, with Triggers outside", () => {
 		await t.mutation(fn("deletePost"), { id });
 		await t.run(async (ctx) => {
 			expect(await ctx.db.get("posts", id)).toBeNull();
+		});
+	});
+
+	it("runs triggers for unverified writes", async () => {
+		const t = setup();
+		const id = (await t.mutation(fn("importPostUnverified"), {
+			title: "Raw",
+			slug: "raw",
+			orgId: "o1",
+			updatedAt: 42,
+		})) as GenericId<"posts">;
+
+		await t.run(async (ctx) => {
+			const post = await ctx.db.get("posts", id);
+			expect(post?.status).toBeUndefined();
+			expect(post?.updatedAt).toBe(42);
+			const comments = await ctx.db
+				.query("comments")
+				.withIndex("by_post", (q) => q.eq("postId", id))
+				.collect();
+			expect(comments.map((c) => c.body)).toEqual(["insert"]);
 		});
 	});
 

@@ -19,6 +19,8 @@ import {
 	ColumnsVerifyFn,
 	DataModelForSchema,
 	UniqueColumnConfigData,
+	UniqueColumnConflict,
+	UniqueRowConflict,
 	UniqueVerifyFn,
 	UniqueRowConfigData,
 	UniqueRowConfigOptions,
@@ -48,9 +50,9 @@ export type ColumnRulesMode = {
 };
 
 const dangerousMethod = {
-	insert: 'dangerouslyInsert()',
-	patch: 'dangerouslyPatch()',
-	replace: 'dangerouslyReplace()',
+	insert: 'ctx.dangerouslyInsert()',
+	patch: 'ctx.dangerouslyPatch()',
+	replace: 'ctx.dangerouslyReplace()',
 } as const;
 
 const columnRuleError = (column: string, message: string): never => {
@@ -70,7 +72,7 @@ const frozenError = (
 		column,
 		by === 'caller'
 			? `"${column}" is frozen: it can't change after insert. ${
-					operation === 'replace' ? 'replace() keeps its stored value, so leave it out. ' : ''
+					operation === 'replace' ? 'ctx.db.replace() keeps its stored value, so leave it out. ' : ''
 				}Use ${dangerousMethod[operation]} to change it.`
 			: `"${column}" is frozen: it can't change after insert, but an extension ${operation === 'replace' ? 'changed' : 'set'} it during a ${operation}. Use ${dangerousMethod[operation]} to change it.`,
 	);
@@ -405,15 +407,16 @@ export const buildUniqueRowVerifier = <
 ) => {
 	type DataModel = DataModelFromSchemaDefinition<S>;
 
-	const uniqueRowError = (message: string): never => {
+	const uniqueRowError = (message: string, conflict?: UniqueRowConflict): never => {
 		throw new ConvexError({
 			message,
 			code: 'UNIQUE_ROW_VERIFICATION_ERROR',
+			...conflict,
 		});
 	};
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
+		const { ctx, tableName, operation, patchId, data } = parseUniqueVerifyArgs(args);
 
 		if (operation !== 'insert') {
 			assertIdInTable(ctx, tableName, patchId);
@@ -491,15 +494,11 @@ export const buildUniqueRowVerifier = <
 				continue;
 			}
 
-			onFail?.({
-				uniqueRow: {
-					existingData: existing,
-				},
-			});
 			uniqueRowError(
 				operation === 'insert'
 					? `Unable to [insert] document. In table [${tableName}], there is an existing row that has the same data combination in the columns: [${fields.join(', ')}].`
 					: `In '${tableName}' table, there already exists a value match of the columns: [${fields.join(',')}].`,
+				{ tableName, index: name, columns: fields, existingId: existing._id as string },
 			);
 		}
 
@@ -522,15 +521,16 @@ export const buildUniqueColumnVerifier = <
 ) => {
 	type DataModel = DataModelFromSchemaDefinition<S>;
 
-	const uniqueColumnError = (message: string): never => {
+	const uniqueColumnError = (message: string, conflict?: UniqueColumnConflict): never => {
 		throw new ConvexError({
 			message,
 			code: 'UNIQUE_COLUMN_VERIFICATION_ERROR',
+			...conflict,
 		});
 	};
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
+		const { ctx, tableName, operation, patchId, data } = parseUniqueVerifyArgs(args);
 
 		if (operation !== 'insert') {
 			assertIdInTable(ctx, tableName, patchId);
@@ -574,14 +574,9 @@ export const buildUniqueColumnVerifier = <
 				continue;
 			}
 
-			onFail?.({
-				uniqueColumn: {
-					conflictingColumn: columnName,
-					existingData: existing,
-				},
-			});
 			uniqueColumnError(
 				`In [${tableName}] table, there already exists value "${value}" in column [${columnName}].`,
+				{ tableName, index: name, column: columnName, existingId: existing._id as string },
 			);
 		}
 

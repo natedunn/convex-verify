@@ -5,8 +5,10 @@ This guide covers an app with no data you need to keep. If the app already has d
 ## 1. Install
 
 ```bash
-npm install convex-verify
+npm install convex-verify convex-helpers
 ```
+
+`convex-helpers` provides the custom mutation that wraps `ctx.db` once for every mutation.
 
 It needs `convex` 1.34.1 or later.
 
@@ -86,7 +88,7 @@ const lowercaseEmail = createExtension(schema, (input) => {
 	return { ...input.data, email: input.data.email.trim().toLowerCase() };
 });
 
-export const { insert, patch, dangerouslyInsert, dangerouslyPatch } = verifyConfig(schema, {
+export const { wrapDb } = verifyConfig(schema, {
 	columns: {
 		users: {
 			tokenIdentifier: { value: signedInTokenIdentifier, managedByConfigOnly: true, frozen: true },
@@ -111,21 +113,39 @@ Notes:
 
 - Value functions can be inline (`value: async (ctx) => ...`, where `ctx` is typed for you) or named. Type a named one's `ctx` as `ColumnValueCtx` when it only uses `auth`, and as `ColumnValueCtx<DataModel>` when it reads tables.
 - A Convex file can export plain functions like these: only exports wrapped in `query`, `mutation` or `action` become API functions.
-- Export `dangerouslyInsert` and `dangerouslyPatch` for seeds and admin fixes. Don't use them in product code.
 
-## 5. Write through the helpers
+## 5. `convex/functions.ts`: wrap `ctx.db` once
+
+```ts
+// convex/functions.ts
+import { type CustomCtx, customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import {
+	internalMutation as rawInternalMutation,
+	mutation as rawMutation,
+} from "./_generated/server";
+import { wrapDb } from "./verify";
+
+export const mutation = customMutation(rawMutation, customCtx(wrapDb));
+export const internalMutation = customMutation(rawInternalMutation, customCtx(wrapDb));
+
+/** Use this in helper functions instead of MutationCtx from ./_generated/server. */
+export type MutationCtx = CustomCtx<typeof mutation>;
+```
+
+If the app uses convex-helpers Triggers, use the version in [SKILL.md](../SKILL.md#with-triggers) instead. Add the ESLint rules from the README's "ESLint" section, so a raw `mutation` import is an error.
+
+## 6. Write with `ctx.db`
 
 ```ts
 // convex/users.ts
 import { v } from "convex/values";
 
-import { mutation } from "./_generated/server";
-import { insert } from "./verify";
+import { mutation } from "./functions";
 
 export const createProfile = mutation({
 	args: { email: v.string(), name: v.string() },
 	// tokenIdentifier comes from the config, so it isn't an argument.
-	handler: (ctx, args) => insert(ctx, "users", args),
+	handler: (ctx, args) => ctx.db.insert("users", args),
 });
 ```
 
@@ -133,13 +153,12 @@ export const createProfile = mutation({
 // convex/posts.ts
 import { ConvexError, v } from "convex/values";
 
-import { mutation } from "./_generated/server";
-import { insert, patch } from "./verify";
+import { mutation } from "./functions";
 
 export const create = mutation({
 	args: { slug: v.string(), title: v.string() },
 	// status gets "draft"; authorId and updatedAt come from the config.
-	handler: (ctx, args) => insert(ctx, "posts", args),
+	handler: (ctx, args) => ctx.db.insert("posts", args),
 });
 
 export const publish = mutation({
@@ -153,14 +172,14 @@ export const publish = mutation({
 			throw new ConvexError({ code: "FORBIDDEN", message: "Only the author can publish." });
 		}
 		// updatedAt is written again automatically.
-		await patch(ctx, "posts", id, { status: "published" });
+		await ctx.db.patch("posts", id, { status: "published" });
 	},
 });
 ```
 
-The arguments' types follow from the rules. `insert(ctx, "posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. So is forwarding an `args` object that contains `authorId`: blocked columns are typed `ManagedColumnBlocked` / `FrozenColumnBlocked`, which no value fits.
+The arguments' types follow from the rules. `ctx.db.insert("posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. So is forwarding an `args` object that contains `authorId`: blocked columns are typed `ManagedColumnBlocked` / `FrozenColumnBlocked`, which no value fits.
 
-## 6. Handle the errors on the client
+## 7. Handle the errors on the client
 
 ```ts
 // src/errors.ts (client)
@@ -219,6 +238,6 @@ Add one test per rule. Write the data that should be refused and assert the erro
 ## Checklist
 
 - [ ] Every index named in `uniqueColumn` and `uniqueRow` is in the schema.
-- [ ] Mutations call `insert`, `patch` and `replace` from `./verify` (or use a verified `ctx.db`, as in the skill's "Verified `ctx.db`" section); `rg -n "db\.(insert|patch|replace)\(" convex/` shows nothing else for configured tables.
-- [ ] The typecheck passes with no casts on the helpers' arguments.
+- [ ] Every mutation comes from `./functions`: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`.
+- [ ] The typecheck passes with no casts on `ctx.db` arguments.
 - [ ] A test exists for each rule.

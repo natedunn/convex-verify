@@ -44,39 +44,39 @@ function assertInlineVerifyConfigTypes(
 	});
 
 	// Columns with a value are optional; managed columns are left out.
-	void full.insert(ctx, 'posts', {
+	void full.wrapDb(ctx).db.insert('posts', {
 		title: 'hello',
 		slug: 'hello',
 	});
 
-	void full.insert(ctx, 'posts', {
+	// @ts-expect-error managedByConfigOnly columns can't be passed to insert (the call fails: the verified overload rejects it)
+	void full.wrapDb(ctx).db.insert('posts', {
 		title: 'hello',
 		slug: 'hello',
-		// @ts-expect-error managedByConfigOnly columns can't be passed to insert
 		authorId: 'author-1',
 	});
 
-	void full.patch(ctx, 'posts', postId, {
-		// @ts-expect-error frozen columns can't be passed to patch
+	// @ts-expect-error frozen columns can't be passed to patch (the call fails: the verified overload rejects it)
+	void full.wrapDb(ctx).db.patch('posts', postId, {
 		orgId: 'org-2',
 	});
 
-	void full.patch(ctx, 'posts', postId, {
-		// @ts-expect-error managedByConfigOnly columns can't be passed to patch
+	// @ts-expect-error managedByConfigOnly columns can't be passed to patch (the call fails: the verified overload rejects it)
+	void full.wrapDb(ctx).db.patch('posts', postId, {
 		updatedAt: 1,
 	});
 
-	void full.patch(ctx, 'posts', postId, { title: 'renamed', status: 'published' });
+	void full.wrapDb(ctx).db.patch('posts', postId, { title: 'renamed', status: 'published' });
 
 	// The escape hatches take every column.
-	void full.dangerouslyInsert(ctx, 'posts', {
+	void full.wrapDb(ctx).dangerouslyInsert('posts', {
 		title: 'hello',
 		slug: 'hello',
 		authorId: 'imported',
 		updatedAt: 1,
 	});
 
-	void full.dangerouslyPatch(ctx, 'posts', postId, {
+	void full.wrapDb(ctx).dangerouslyPatch('posts', postId, {
 		orgId: 'org-2',
 		authorId: 'fixed',
 		updatedAt: 1,
@@ -373,20 +373,20 @@ function assertValueShapesAndUnionTables(
 			},
 		},
 	});
-	void shapes.insert(ctx, 'settings', { title: 'Settings' });
+	void shapes.wrapDb(ctx).db.insert('settings', { title: 'Settings' });
 
 	// Union tables keep each member's columns, with and without rules.
-	void shapes.insert(ctx, 'events', { kind: 'click', x: 1 });
-	void shapes.insert(ctx, 'events', { kind: 'view', page: '/home' });
-	void shapes.patch(ctx, 'events', eventId, { x: 2 });
+	void shapes.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });
+	void shapes.wrapDb(ctx).db.insert('events', { kind: 'view', page: '/home' });
+	void shapes.wrapDb(ctx).db.patch('events', eventId, { x: 2 });
 	// @ts-expect-error a member's columns don't mix with another's
-	void shapes.insert(ctx, 'events', { kind: 'view', x: 1 });
+	void shapes.wrapDb(ctx).db.insert('events', { kind: 'view', x: 1 });
 	// @ts-expect-error createdBy is managed in every member
-	void shapes.insert(ctx, 'events', { kind: 'click', x: 1, createdBy: 'me' });
+	void shapes.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1, createdBy: 'me' });
 
 	const empty = verifyConfig(schema, {});
-	void empty.insert(ctx, 'events', { kind: 'click', x: 1 });
-	void empty.patch(ctx, 'events', eventId, { page: '/about' });
+	void empty.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });
+	void empty.wrapDb(ctx).db.patch('events', eventId, { page: '/about' });
 
 	verifyConfig(schema, {
 		// @ts-expect-error a nested value of the wrong type
@@ -418,7 +418,7 @@ function assertForwardedObjectsAreChecked(
 	postId: GenericId<'posts'>,
 	args: { title: string; slug: string; authorId: string; orgId: string; updatedAt: number },
 ) {
-	const { insert, patch, dangerouslyInsert, dangerouslyPatch } = verifyConfig(schema, {
+	const { wrapDb } = verifyConfig(schema, {
 		columns: {
 			posts: {
 				orgId: { frozen: true },
@@ -431,20 +431,28 @@ function assertForwardedObjectsAreChecked(
 	// A forwarded object or a spread that carries a blocked column is a type error,
 	// not only an object literal.
 	// @ts-expect-error authorId is managedByConfigOnly
-	void insert(ctx, 'posts', args);
+	void wrapDb(ctx).db.insert('posts', args);
 	// @ts-expect-error authorId is managedByConfigOnly
-	void insert(ctx, 'posts', { ...args });
+	void wrapDb(ctx).db.insert('posts', { ...args });
 	// @ts-expect-error orgId is frozen
-	void patch(ctx, 'posts', postId, { title: args.title, orgId: args.orgId });
-	// @ts-expect-error updatedAt is managedByConfigOnly
-	void patch(ctx, 'posts', postId, { ...args });
+	void wrapDb(ctx).db.patch('posts', postId, { title: args.title, orgId: args.orgId });
+	// @ts-expect-error authorId and updatedAt are managedByConfigOnly
+	void wrapDb(ctx).db.patch('posts', postId, { ...args });
 
 	// Picking the fields works, and the escape hatches accept the whole object.
 	const { authorId: _authorId, updatedAt: _updatedAt, ...rest } = args;
-	void insert(ctx, 'posts', rest);
-	void patch(ctx, 'posts', postId, { title: args.title });
-	void dangerouslyInsert(ctx, 'posts', args);
-	void dangerouslyPatch(ctx, 'posts', postId, args);
+	void wrapDb(ctx).db.insert('posts', rest);
+	void wrapDb(ctx).db.patch('posts', postId, { title: args.title });
+	void wrapDb(ctx).dangerouslyInsert('posts', args);
+	void wrapDb(ctx).dangerouslyPatch('posts', postId, args);
+
+	// The unverified methods take Convex's own input: no column is blocked, and
+	// no value is filled in, so every required column must be passed.
+	void wrapDb(ctx).unverifiedInsert('posts', args);
+	void wrapDb(ctx).unverifiedPatch('posts', postId, args);
+	void wrapDb(ctx).unverifiedReplace('posts', postId, args);
+	// @ts-expect-error authorId is required: unverifiedInsert fills nothing in
+	void wrapDb(ctx).unverifiedInsert('posts', rest);
 }
 
 void assertForwardedObjectsAreChecked;
@@ -455,7 +463,7 @@ function assertReplaceTypes(
 	userId: GenericId<'users'>,
 	args: { title: string; slug: string; orgId: string },
 ) {
-	const { patch, replace, dangerouslyReplace } = verifyConfig(schema, {
+	const { wrapDb } = verifyConfig(schema, {
 		columns: {
 			posts: {
 				status: { value: 'draft' },
@@ -467,25 +475,25 @@ function assertReplaceTypes(
 	});
 
 	// Same input as insert: columns with a value are optional; frozen and managed are blocked.
-	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x' });
+	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x' });
 	// @ts-expect-error title is required: replace writes a whole document
-	void replace(ctx, 'posts', postId, { slug: 'x' });
+	void wrapDb(ctx).db.replace('posts', postId, { slug: 'x' });
 	// @ts-expect-error orgId is frozen: replace keeps its stored value
-	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x', orgId: 'o' });
+	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x', orgId: 'o' });
 	// @ts-expect-error orgId is frozen, also in a forwarded object
-	void replace(ctx, 'posts', postId, args);
+	void wrapDb(ctx).db.replace('posts', postId, args);
 	// @ts-expect-error updatedAt is managedByConfigOnly
-	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x', updatedAt: 1 });
+	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x', updatedAt: 1 });
 	// @ts-expect-error the id is from another table
-	void replace(ctx, 'posts', userId, { title: 'x', slug: 'x' });
+	void wrapDb(ctx).db.replace('posts', userId, { title: 'x', slug: 'x' });
 	// @ts-expect-error the id is from another table
-	void patch(ctx, 'posts', userId, { title: 'x' });
+	void wrapDb(ctx).db.patch('posts', userId, { title: 'x' });
 
 	// dangerouslyReplace takes any column; frozen ones are optional (kept when left out).
-	void dangerouslyReplace(ctx, 'posts', postId, args);
-	void dangerouslyReplace(ctx, 'posts', postId, { title: 'x', slug: 'x', authorId: 'a', updatedAt: 1 });
+	void wrapDb(ctx).dangerouslyReplace('posts', postId, args);
+	void wrapDb(ctx).dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a', updatedAt: 1 });
 	// @ts-expect-error title is still required
-	void dangerouslyReplace(ctx, 'posts', postId, { slug: 'x' });
+	void wrapDb(ctx).dangerouslyReplace('posts', postId, { slug: 'x' });
 }
 
 void assertReplaceTypes;

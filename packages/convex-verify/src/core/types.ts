@@ -3,7 +3,6 @@ import {
 	DataModelFromSchemaDefinition,
 	DocumentByName,
 	GenericDatabaseReader,
-	GenericDocument,
 	GenericMutationCtx,
 	GenericSchema,
 	Indexes,
@@ -66,20 +65,44 @@ export type MutationCtxForSchema<S extends SchemaDefinition<GenericSchema, boole
 >;
 
 // =============================================================================
-// OnFail Types
+// Uniqueness errors
 // =============================================================================
 
-export type OnFailArgs<D extends GenericDocument> = {
-	uniqueColumn?: {
-		conflictingColumn: keyof D;
-		existingData: D;
-	};
-	uniqueRow?: {
-		existingData: D | null;
-	};
+/**
+ * What a `uniqueColumn` conflict adds to the `ConvexError`'s `data`, next to
+ * `code: 'UNIQUE_COLUMN_VERIFICATION_ERROR'` and `message`. `existingId` is
+ * the row that already has the value. A config error (an index with more
+ * than one field) throws the same code without these fields.
+ */
+export type UniqueColumnConflict = {
+	tableName: string;
+	index: string;
+	column: string;
+	existingId: string;
 };
 
-export type OnFailCallback<D extends GenericDocument> = (args: OnFailArgs<D>) => void;
+/**
+ * What a `uniqueRow` conflict adds to the `ConvexError`'s `data`, next to
+ * `code: 'UNIQUE_ROW_VERIFICATION_ERROR'` and `message`. `existingId` is the
+ * row that already has the combination.
+ */
+export type UniqueRowConflict = {
+	tableName: string;
+	index: string;
+	columns: string[];
+	existingId: string;
+};
+
+/** The `data` of a uniqueness `ConvexError`. The conflict fields are there when a row conflicts. */
+export type UniqueColumnErrorData = {
+	code: 'UNIQUE_COLUMN_VERIFICATION_ERROR';
+	message: string;
+} & Partial<UniqueColumnConflict>;
+
+export type UniqueRowErrorData = {
+	code: 'UNIQUE_ROW_VERIFICATION_ERROR';
+	message: string;
+} & Partial<UniqueRowConflict>;
 
 // =============================================================================
 // Config Data Types
@@ -127,8 +150,8 @@ type StaticValueInput<V> = 0 extends 1 & V
  * - `frozen: true`: nobody can change the column after insert. It always wins,
  *   so `managedByConfigOnly` + `frozen` is written once, at insert.
  *
- * `dangerouslyInsert()` and `dangerouslyPatch()` lift `managedByConfigOnly` and
- * `frozen`: they write exactly what you pass.
+ * `ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()`
+ * lift `managedByConfigOnly` and `frozen`: they write exactly what you pass.
  */
 export type ColumnRule<DM extends DMGeneric, V> = {
 	value?: StaticValueInput<V> | ((ctx: ColumnValueCtx<DM>) => V | Promise<V>);
@@ -377,14 +400,14 @@ type DocFor<
 /**
  * The type of a column a rule blocks. No value fits it, so passing the column is
  * a type error that quotes the rule, even when it arrives in a forwarded object
- * or a spread (`patch(ctx, "posts", id, args)`), where TypeScript wouldn't flag
+ * or a spread (`ctx.db.patch("posts", id, args)`), where TypeScript wouldn't flag
  * an unknown key.
  */
 export type ManagedColumnBlocked = {
-	readonly 'managedByConfigOnly: only the config writes this column. Use dangerouslyInsert(), dangerouslyPatch() or dangerouslyReplace() to set it.': never;
+	readonly 'managedByConfigOnly: only the config writes this column. Use ctx.dangerouslyInsert(), ctx.dangerouslyPatch() or ctx.dangerouslyReplace() to set it.': never;
 };
 export type FrozenColumnBlocked = {
-	readonly "frozen: this column can't change after insert. Use dangerouslyPatch() or dangerouslyReplace() to change it.": never;
+	readonly "frozen: this column can't change after insert. Use ctx.dangerouslyPatch() or ctx.dangerouslyReplace() to change it.": never;
 };
 
 /** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
@@ -483,8 +506,8 @@ export type DangerousPatchInput<
 
 /**
  * `ctx.db` after `wrapDb(ctx)`: reads are Convex's own; `insert`, `patch` and
- * `replace` run the rules and are typed like `insert()`, `patch()` and
- * `replace()`. Every write takes the table name.
+ * `replace` run the rules and are typed by them. Every write takes the table
+ * name.
  */
 export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boolean>, VC> = Omit<
 	GenericDatabaseWriter<DataModelForSchema<S>>,
@@ -573,9 +596,11 @@ type ConvexWriterCompatibility<DM extends GenericDataModel> = {
 
 /**
  * The escape hatches on a verified ctx. Each writes exactly what you pass
- * through `ctx.db`, so Triggers still run, with `managedByConfigOnly` and
- * `frozen` lifted for that write. Extensions and uniqueness checks still run.
- * Call them as methods of ctx (`ctx.dangerouslyPatch(...)`), not detached.
+ * through `ctx.db`, so Triggers still run. The `dangerously*` methods lift
+ * `managedByConfigOnly` and `frozen` for that write, and extensions and
+ * uniqueness checks still run. The `unverified*` methods skip convex-verify
+ * entirely. Call them as methods of ctx (`ctx.dangerouslyPatch(...)`), not
+ * detached.
  */
 export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
 	/** Inserts exactly what you pass, including `managedByConfigOnly` columns. */
@@ -602,6 +627,32 @@ export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, bool
 		id: GenericId<NonUnion<TN>>,
 		value: DangerousReplaceInput<S, VC, TN>,
 	): Promise<void>;
+	/**
+	 * Convex's own insert, with convex-verify skipped: no column rules,
+	 * extensions or uniqueness checks. Triggers still run.
+	 */
+	unverifiedInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		value: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+	): Promise<GenericId<TN>>;
+	/**
+	 * Convex's own patch, with convex-verify skipped: no column rules,
+	 * extensions or uniqueness checks. Triggers still run.
+	 */
+	unverifiedPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: Partial<DocumentByName<DataModelForSchema<S>, TN>>,
+	): Promise<void>;
+	/**
+	 * Convex's own replace, with convex-verify skipped: no column rules,
+	 * extensions or uniqueness checks. Triggers still run.
+	 */
+	unverifiedReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: WithOptionalSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+	): Promise<void>;
 };
 
 /** The ctx `wrapDb(ctx)` returns: `ctx` with a verified `db` and the escape hatches. */
@@ -622,7 +673,6 @@ export type VerifyInsertInput<
 	ctx: MutationCtxForSchema<S>;
 	tableName: TN;
 	operation: 'insert';
-	onFail?: OnFailCallback<DocumentByName<DataModelForSchema<S>, TN>>;
 	schema: S;
 	patchId?: undefined;
 	data: TData;
@@ -637,7 +687,6 @@ export type VerifyPatchInput<
 	tableName: TN;
 	operation: 'patch';
 	patchId: GenericId<TN>;
-	onFail?: OnFailCallback<DocumentByName<DataModelForSchema<S>, TN>>;
 	schema: S;
 	data: TData;
 };

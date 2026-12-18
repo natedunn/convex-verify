@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, it, expect } from "vitest";
-import type { DataModelForSchema, UniqueColumnConfigData } from "../core/types";
+import { ConvexError } from "convex/values";
+import type { DataModelForSchema, UniqueColumnConfigData, UniqueColumnErrorData } from "../core/types";
 import { verifyConfig } from "../core/verifyConfig";
 import schema from "../__tests__/schema";
 import { modules } from "../__tests__/modules";
@@ -10,14 +11,14 @@ describe("uniqueColumnConfig", () => {
 		it("allows insert when no duplicate exists", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				const id = await insert(ctx, "users", {
+				const id = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -28,14 +29,14 @@ describe("uniqueColumnConfig", () => {
 		it("supports direct verifier calls with partial data", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, verify } = verifyConfig(schema, {
+			const { wrapDb, verify } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email", "by_username"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "users", {
+				await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -53,7 +54,7 @@ describe("uniqueColumnConfig", () => {
 		it("throws error when duplicate email exists on insert", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
@@ -61,7 +62,7 @@ describe("uniqueColumnConfig", () => {
 
 			// Insert first user
 			await t.run(async (ctx) => {
-				await insert(ctx, "users", {
+				await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -70,7 +71,7 @@ describe("uniqueColumnConfig", () => {
 			// Try to insert duplicate
 			await t.run(async (ctx) => {
 				await expect(
-					insert(ctx, "users", {
+					wrapDb(ctx).db.insert("users", {
 						email: "alice@example.com",
 						username: "alice2",
 					})
@@ -81,20 +82,20 @@ describe("uniqueColumnConfig", () => {
 		it("allows insert with different email values", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "users", {
+				await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
 
 				// Different email should work
-				const id = await insert(ctx, "users", {
+				const id = await wrapDb(ctx).db.insert("users", {
 					email: "bob@example.com",
 					username: "bob",
 				});
@@ -105,14 +106,14 @@ describe("uniqueColumnConfig", () => {
 		it("validates multiple unique columns", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email", "by_username"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "users", {
+				await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -121,7 +122,7 @@ describe("uniqueColumnConfig", () => {
 			// Same email should fail
 			await t.run(async (ctx) => {
 				await expect(
-					insert(ctx, "users", {
+					wrapDb(ctx).db.insert("users", {
 						email: "alice@example.com",
 						username: "different",
 					})
@@ -131,7 +132,7 @@ describe("uniqueColumnConfig", () => {
 			// Same username should also fail
 			await t.run(async (ctx) => {
 				await expect(
-					insert(ctx, "users", {
+					wrapDb(ctx).db.insert("users", {
 						email: "different@example.com",
 						username: "alice",
 					})
@@ -144,7 +145,7 @@ describe("uniqueColumnConfig", () => {
 		it("allows patch when updating same document with same value", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
@@ -152,7 +153,7 @@ describe("uniqueColumnConfig", () => {
 
 			let userId: any;
 			await t.run(async (ctx) => {
-				userId = await insert(ctx, "users", {
+				userId = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -161,7 +162,7 @@ describe("uniqueColumnConfig", () => {
 			// Patch same user with same email (should work)
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "users", userId, { email: "alice@example.com" })
+					wrapDb(ctx).db.patch("users", userId, { email: "alice@example.com" })
 				).resolves.not.toThrow();
 			});
 		});
@@ -169,7 +170,7 @@ describe("uniqueColumnConfig", () => {
 		it("allows patch to change email to new unique value", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
@@ -177,7 +178,7 @@ describe("uniqueColumnConfig", () => {
 
 			let userId: any;
 			await t.run(async (ctx) => {
-				userId = await insert(ctx, "users", {
+				userId = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -186,7 +187,7 @@ describe("uniqueColumnConfig", () => {
 			// Change to new email should work
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "users", userId, { email: "newalice@example.com" })
+					wrapDb(ctx).db.patch("users", userId, { email: "newalice@example.com" })
 				).resolves.not.toThrow();
 			});
 		});
@@ -194,7 +195,7 @@ describe("uniqueColumnConfig", () => {
 		it("throws error when patching to existing email of another user", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
@@ -202,11 +203,11 @@ describe("uniqueColumnConfig", () => {
 
 			let aliceId: any;
 			await t.run(async (ctx) => {
-				aliceId = await insert(ctx, "users", {
+				aliceId = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
-				await insert(ctx, "users", {
+				await wrapDb(ctx).db.insert("users", {
 					email: "bob@example.com",
 					username: "bob",
 				});
@@ -215,56 +216,51 @@ describe("uniqueColumnConfig", () => {
 			// Try to change Alice's email to Bob's email
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "users", aliceId, { email: "bob@example.com" })
+					wrapDb(ctx).db.patch("users", aliceId, { email: "bob@example.com" })
 				).rejects.toThrowError(/already exists/);
 			});
 		});
 	});
 
-	describe("onFail callback", () => {
-		it("calls onFail with conflict details", async () => {
+	describe("conflict details", () => {
+		it("puts the existing row's id and the column in the error data", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
 			});
 
-			await t.run(async (ctx) => {
-				await insert(ctx, "users", {
+			const existingId = await t.run(async (ctx) =>
+				wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
-				});
-			});
+				})
+			);
 
-			let onFailCalled = false;
-			let conflictData: any = null;
-
-			await t.run(async (ctx) => {
-				try {
-					await insert(
-						ctx,
-						"users",
-						{
-							email: "alice@example.com",
-							username: "alice2",
-						},
-						{
-							onFail: (args) => {
-								onFailCalled = true;
-								conflictData = args.uniqueColumn;
-							},
+			const error = await t.run(async (ctx) =>
+				wrapDb(ctx)
+					.db.insert("users", {
+						email: "alice@example.com",
+						username: "alice2",
+					})
+					.then(
+						() => null,
+						(e: unknown) => {
+							expect(e).toBeInstanceOf(ConvexError);
+							return (e as ConvexError<UniqueColumnErrorData>).data;
 						}
-					);
-				} catch {
-					// Expected to throw
-				}
-			});
+					)
+			);
 
-			expect(onFailCalled).toBe(true);
-			expect(conflictData).toBeDefined();
-			expect(conflictData?.conflictingColumn).toBe("email");
+			expect(error).toMatchObject({
+				code: "UNIQUE_COLUMN_VERIFICATION_ERROR",
+				tableName: "users",
+				index: "by_email",
+				column: "email",
+				existingId,
+			});
 		});
 	});
 
@@ -272,7 +268,7 @@ describe("uniqueColumnConfig", () => {
 		it("allows operations on tables without unique column config", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueColumn: {
 					users: ["by_email"],
 				},
@@ -280,7 +276,7 @@ describe("uniqueColumnConfig", () => {
 
 			// Posts table has no uniqueColumn config, should work freely
 			await t.run(async (ctx) => {
-				const id = await insert(ctx, "posts", {
+				const id = await wrapDb(ctx).db.insert("posts", {
 					title: "Test Post",
 					slug: "test-post",
 					authorId: "author123",
@@ -288,7 +284,7 @@ describe("uniqueColumnConfig", () => {
 				expect(id).toBeDefined();
 
 				// Duplicate slug should be allowed since no config
-				const id2 = await insert(ctx, "posts", {
+				const id2 = await wrapDb(ctx).db.insert("posts", {
 					title: "Another Post",
 					slug: "test-post", // Same slug
 					authorId: "author123",
@@ -306,7 +302,7 @@ describe("uniqueColumnConfig", () => {
 				users: ["by_email"],
 			};
 
-			const { insert, verify, config } = verifyConfig(schema, {
+			const { wrapDb, verify, config } = verifyConfig(schema, {
 				uniqueColumn,
 			});
 
@@ -314,7 +310,7 @@ describe("uniqueColumnConfig", () => {
 
 			let userId: any;
 			await t.run(async (ctx) => {
-				userId = await insert(ctx, "users", {
+				userId = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});

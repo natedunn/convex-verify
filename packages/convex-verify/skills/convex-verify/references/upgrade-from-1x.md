@@ -1,6 +1,6 @@
 # Upgrade from convex-verify 1.x to 2.x
 
-2.x replaces `defaultValues` and `protectedColumns` with `columns`, and fixes several uniqueness bugs. Most of the work is mechanical and the typecheck finds it. The changes the typecheck can't find are in [step 4](#4-check-the-runtime-changes-the-typecheck-cant-see). Go through them one by one.
+2.x replaces `defaultValues` and `protectedColumns` with `columns`, replaces the `insert` / `patch` helpers with a wrapped `ctx.db`, and fixes several uniqueness bugs. Most of the work is mechanical and the typecheck finds it. The changes the typecheck can't find are in [step 5](#5-check-the-runtime-changes-the-typecheck-cant-see). Go through them one by one.
 
 ## 1. Find out which 1.x API the app uses
 
@@ -15,7 +15,7 @@ Look at the app's verify config (usually `convex/verify.ts`):
 Then upgrade the package:
 
 ```bash
-npm install convex-verify@^2
+npm install convex-verify@^2 convex-helpers
 ```
 
 2.x needs `convex` 1.34.1 or later (1.0 accepted 1.31.3).
@@ -43,7 +43,7 @@ npm install convex-verify@^2
 | `protectedColumns: { posts: ["authorId"] }` | `columns: { posts: { authorId: { frozen: true } } }` |
 | A column in both | One entry: `{ value: ..., frozen: true }` |
 | `verify.defaultValues("posts", data)` | `verify.columns("posts", data)`. With value functions, use `verify.columns({ ctx, tableName: "posts", operation: "insert", schema, data })`. |
-| `verify.protectedColumns(...)` / `stripProtectedPatchColumns(...)` | Removed. `patch()` refuses frozen columns itself. |
+| `verify.protectedColumns(...)` / `stripProtectedPatchColumns(...)` | Removed. `ctx.db.patch` refuses frozen columns itself. |
 
 A function `defaultValues` built every table's defaults on each insert. A `value` function belongs to one column and runs only when that column needs a value. It gets `{ auth, db }`, with `db` read-only, so it can look up the signed-in user.
 
@@ -75,32 +75,52 @@ The renames:
 - `context.ctx` → `input.ctx`
 - `context.patchId` → `input.patchId`
 - `context.tableName` → `input.tableName`
-- `context.operation`, `context.onFail`, `context.schema` → `input.operation`, `input.onFail`, `input.schema`
+- `context.operation`, `context.schema` → `input.operation`, `input.schema`
+- `context.onFail` → removed: there is no `onFail` in 2.x
 - `context.config` → a constant in the closure
 - `data` → `input.data`
 
 A plugin that ran on every table needs a `tableName` check now, because `input.data` is only typed once it's narrowed to one table. Change `ctx.db.get(id)` to `ctx.db.get(tableName, id)` while you're there.
 
-## 3. Run the typecheck and fix what it reports
+## 3. Move the writes to `ctx.db`
 
-- **`not assignable to type 'FrozenColumnBlocked'` on a `patch`:** the column is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, or pick the fields out of a forwarded object, and behaviour stays the same.
+2.x doesn't return `insert`, `patch`, `dangerouslyInsert` or `dangerouslyPatch`. It returns `wrapDb`, which makes `ctx.db` run the rules.
+
+1. Export `wrapDb` from the config: `export const { wrapDb, verify } = verifyConfig(schema, { ... })`.
+2. Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app uses Triggers, use the version in [SKILL.md](../SKILL.md#with-triggers).
+3. In every file with mutations, import `mutation` / `internalMutation` from `./functions` instead of `./_generated/server`, and do the same for `MutationCtx` in helper functions.
+4. Rewrite the calls:
+
+| 1.x | 2.x |
+| --- | --- |
+| `insert(ctx, "posts", data)` | `ctx.db.insert("posts", data)` |
+| `patch(ctx, "posts", id, data)` | `ctx.db.patch("posts", id, data)` |
+| `dangerouslyPatch(ctx, "posts", id, data)` | `ctx.dangerouslyPatch("posts", id, data)` |
+| `insert(ctx, "posts", data, { onFail })` | `ctx.db.insert("posts", data)` in a `try`; read the conflict from the `ConvexError`'s `data` (`existingId` and the column or columns) |
+| `ctx.db.patch(id, data)` (id only) | `ctx.db.patch("posts", id, data)`: the verified `ctx.db` refuses the id-only forms |
+
+Direct `ctx.db` writes that used to bypass the helpers now go through the rules too. If one of them must keep skipping convex-verify (a migration, say), change it to `ctx.unverifiedInsert` / `ctx.unverifiedPatch` / `ctx.unverifiedReplace` with a comment that says why.
+
+## 4. Run the typecheck and fix what it reports
+
+- **`not assignable to type 'FrozenColumnBlocked'` on a patch:** the column is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, or pick the fields out of a forwarded object, and behaviour stays the same.
 - **`not assignable to type 'ManagedColumnBlocked'`:** the column is now `managedByConfigOnly`. Remove it.
-- **An index name rejected in `uniqueColumn`/`uniqueRow`:** see the uniqueness changes in step 4.
-- **`'identifiers' does not exist`, or a `{ index: ... }` entry rejected in `uniqueColumn`:** `identifiers` is removed. Delete it, and write a `uniqueColumn` entry as the plain index name (`"by_email"`). Then read the `identifiers` item in step 4.
-- **`editableColumn` / `requiredColumn` on `onFail` args:** removed. Column rules throw instead of reporting.
+- **An index name rejected in `uniqueColumn`/`uniqueRow`:** see the uniqueness changes in step 5.
+- **`'identifiers' does not exist`, or a `{ index: ... }` entry rejected in `uniqueColumn`:** `identifiers` is removed. Delete it, and write a `uniqueColumn` entry as the plain index name (`"by_email"`). Then read the `identifiers` item in step 5.
+- **`onFail`, `OnFailArgs` or `OnFailCallback`:** removed. Catch the `ConvexError` instead: a uniqueness error's `data` has `existingId` and the column or columns (types `UniqueColumnErrorData` and `UniqueRowErrorData`). Column rules throw instead of reporting `editableColumn` / `requiredColumn`.
 
 Don't fix any of these with a cast.
 
-## 4. Check the runtime changes the typecheck can't see
+## 5. Check the runtime changes the typecheck can't see
 
 Go through each item and fix or confirm it.
 
 **Column rules**
 
-- [ ] **`patch()` throws on frozen columns instead of stripping them.** TypeScript catches this, including objects forwarded whole, but only for typed data. Data typed `any`, or cast, still reaches the runtime and throws `COLUMN_RULE_ERROR` where 1.x dropped the column. Look for casts and `v.any()` arguments on `patch` calls.
-- [ ] **A literal `undefined` for a frozen column** (`patch(ctx, "posts", id, { orgId: undefined })`) type-checks, but it throws, because it would remove the field. In 1.x it was dropped. On `insert`, `undefined` for a managed column counts as left out, and the config's value is written.
-- [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `dangerouslyPatch`, or stop doing it.
-- [ ] **`ctx.db.replace` calls on configured tables skipped every rule in 1.x.** 2.x has `replace(ctx, table, id, doc)`: switch them over. It removes plain columns you leave out, like `ctx.db.replace`, but fills values, rewrites managed columns and keeps frozen ones. Passing a frozen column to it is refused; use `dangerouslyReplace` to restore a document exactly.
+- [ ] **A patch throws on frozen columns instead of stripping them.** TypeScript catches this, including objects forwarded whole, but only for typed data. Data typed `any`, or cast, still reaches the runtime and throws `COLUMN_RULE_ERROR` where 1.x dropped the column. Look for casts and `v.any()` arguments on `ctx.db.patch` calls.
+- [ ] **A literal `undefined` for a frozen column** (`ctx.db.patch("posts", id, { orgId: undefined })`) type-checks, but it throws, because it would remove the field. In 1.x it was dropped. On an insert, `undefined` for a managed column counts as left out, and the config's value is written.
+- [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `ctx.dangerouslyPatch`, or stop doing it.
+- [ ] **`ctx.db.replace` calls on configured tables skipped every rule in 1.x.** On the wrapped `ctx.db` they go through the rules: plain columns you leave out are still removed, but values are filled, managed columns rewritten and frozen ones kept. Passing a frozen column is refused; use `ctx.dangerouslyReplace` to restore a document exactly.
 - [ ] **Extensions also run on `replace`,** with `operation: "replace"`, `patchId`, and the whole document as `data`. An extension that treats every operation other than `"insert"` as a partial patch still works, but check any that compare `operation` against `"patch"` alone.
 - [ ] **A default now applies when the caller passes `undefined` explicitly**, as in `{ status: args.status }` with no `args.status`. 1.x kept the `undefined`, so the field stayed empty, or the schema validator refused the insert.
 
@@ -115,21 +135,23 @@ Go through each item and fix or confirm it.
 
 **Patch ids**
 
-- [ ] **`patch(ctx, "users", postId, ...)` throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it silently patched the post. Direct `verify.uniqueRow` / `verify.uniqueColumn` patch calls check the id too.
+- [ ] **`ctx.db.patch("users", postId, ...)` throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it silently patched the post. Direct `verify.uniqueRow` / `verify.uniqueColumn` patch calls check the id too.
 
 **Fewer refusals** (no action needed, but tests that expected the old errors will fail)
 
 - [ ] A `uniqueRow` patch that doesn't touch any field of the index skips the check.
 - [ ] A `uniqueRow` patch that unsets an optional index field no longer throws "Incomplete data".
 
-## 5. Verify
+## 6. Verify
 
 ```bash
-rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|onFail|OnFail|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "\b(insert|patch|replace|dangerously(Insert|Patch|Replace))\(ctx" convex/ src/
+rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/
 ```
 
-That should return nothing. It covers the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
+The first two should return nothing, and the third only `convex/functions.ts`. They cover the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, `onFail` with `OnFailArgs` and `OnFailCallback`, the `insert(ctx, ...)` helper calls, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
 
-- [ ] The typecheck passes with no casts added to the helpers' arguments.
+- [ ] The typecheck passes with no casts added to `ctx.db` arguments.
 - [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).
-- [ ] The step 4 items are resolved, and the uniqueness audit found nothing or the user decided what to do.
+- [ ] The step 5 items are resolved, and the uniqueness audit found nothing or the user decided what to do.

@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, it, expect } from "vitest";
-import type { DataModelForSchema, UniqueRowConfigData } from "../core/types";
+import { ConvexError } from "convex/values";
+import type { DataModelForSchema, UniqueRowConfigData, UniqueRowErrorData } from "../core/types";
 import { verifyConfig } from "../core/verifyConfig";
 import schema from "../__tests__/schema";
 import { modules } from "../__tests__/modules";
@@ -10,14 +11,14 @@ describe("uniqueRowConfig", () => {
 		it("allows insert when no duplicate row exists", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				const id = await insert(ctx, "posts", {
+				const id = await wrapDb(ctx).db.insert("posts", {
 					title: "My First Post",
 					slug: "my-first-post",
 					authorId: "author123",
@@ -29,21 +30,21 @@ describe("uniqueRowConfig", () => {
 		it("allows same slug for different authors", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+				await wrapDb(ctx).db.insert("posts", {
 					title: "First Author Post",
 					slug: "hello-world",
 					authorId: "author1",
 				});
 
 				// Same slug, different author - should work
-				const id = await insert(ctx, "posts", {
+				const id = await wrapDb(ctx).db.insert("posts", {
 					title: "Second Author Post",
 					slug: "hello-world",
 					authorId: "author2",
@@ -55,14 +56,14 @@ describe("uniqueRowConfig", () => {
 		it("throws error when duplicate author+slug combination exists", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+				await wrapDb(ctx).db.insert("posts", {
 					title: "Original Post",
 					slug: "my-post",
 					authorId: "author123",
@@ -72,7 +73,7 @@ describe("uniqueRowConfig", () => {
 			// Same author + same slug should fail
 			await t.run(async (ctx) => {
 				await expect(
-					insert(ctx, "posts", {
+					wrapDb(ctx).db.insert("posts", {
 						title: "Duplicate Post",
 						slug: "my-post",
 						authorId: "author123",
@@ -84,14 +85,14 @@ describe("uniqueRowConfig", () => {
 		it("treats empty strings as real composite index values", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+				await wrapDb(ctx).db.insert("posts", {
 					title: "Original Post",
 					slug: "",
 					authorId: "author123",
@@ -100,7 +101,7 @@ describe("uniqueRowConfig", () => {
 
 			await t.run(async (ctx) => {
 				await expect(
-					insert(ctx, "posts", {
+					wrapDb(ctx).db.insert("posts", {
 						title: "Duplicate Empty Slug",
 						slug: "",
 						authorId: "author123",
@@ -112,21 +113,21 @@ describe("uniqueRowConfig", () => {
 		it("allows different slugs for same author", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+				await wrapDb(ctx).db.insert("posts", {
 					title: "First Post",
 					slug: "first-post",
 					authorId: "author123",
 				});
 
 				// Same author, different slug - should work
-				const id = await insert(ctx, "posts", {
+				const id = await wrapDb(ctx).db.insert("posts", {
 					title: "Second Post",
 					slug: "second-post",
 					authorId: "author123",
@@ -140,7 +141,7 @@ describe("uniqueRowConfig", () => {
 		it("allows patch that does not create duplicate", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
@@ -148,7 +149,7 @@ describe("uniqueRowConfig", () => {
 
 			let postId: any;
 			await t.run(async (ctx) => {
-				postId = await insert(ctx, "posts", {
+				postId = await wrapDb(ctx).db.insert("posts", {
 					title: "My Post",
 					slug: "my-post",
 					authorId: "author123",
@@ -158,7 +159,7 @@ describe("uniqueRowConfig", () => {
 			// Patch title only (doesn't affect uniqueness)
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "posts", postId, { title: "Updated Title" })
+					wrapDb(ctx).db.patch("posts", postId, { title: "Updated Title" })
 				).resolves.not.toThrow();
 			});
 		});
@@ -166,7 +167,7 @@ describe("uniqueRowConfig", () => {
 		it("allows patch to change slug to unique value", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
@@ -174,7 +175,7 @@ describe("uniqueRowConfig", () => {
 
 			let postId: any;
 			await t.run(async (ctx) => {
-				postId = await insert(ctx, "posts", {
+				postId = await wrapDb(ctx).db.insert("posts", {
 					title: "My Post",
 					slug: "old-slug",
 					authorId: "author123",
@@ -184,7 +185,7 @@ describe("uniqueRowConfig", () => {
 			// Change slug to new unique value
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "posts", postId, { slug: "new-slug" })
+					wrapDb(ctx).db.patch("posts", postId, { slug: "new-slug" })
 				).resolves.not.toThrow();
 			});
 		});
@@ -192,7 +193,7 @@ describe("uniqueRowConfig", () => {
 		it("throws error when patch would create duplicate row", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
@@ -200,12 +201,12 @@ describe("uniqueRowConfig", () => {
 
 			let firstPostId: any;
 			await t.run(async (ctx) => {
-				firstPostId = await insert(ctx, "posts", {
+				firstPostId = await wrapDb(ctx).db.insert("posts", {
 					title: "First Post",
 					slug: "first-post",
 					authorId: "author123",
 				});
-				await insert(ctx, "posts", {
+				await wrapDb(ctx).db.insert("posts", {
 					title: "Second Post",
 					slug: "second-post",
 					authorId: "author123",
@@ -215,7 +216,7 @@ describe("uniqueRowConfig", () => {
 			// Try to change first post's slug to match second post
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "posts", firstPostId, { slug: "second-post" })
+					wrapDb(ctx).db.patch("posts", firstPostId, { slug: "second-post" })
 				).rejects.toThrowError(/already exists/);
 			});
 		});
@@ -223,7 +224,7 @@ describe("uniqueRowConfig", () => {
 		it("allows patch with same values on same document", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert, patch } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
@@ -231,7 +232,7 @@ describe("uniqueRowConfig", () => {
 
 			let postId: any;
 			await t.run(async (ctx) => {
-				postId = await insert(ctx, "posts", {
+				postId = await wrapDb(ctx).db.insert("posts", {
 					title: "My Post",
 					slug: "my-post",
 					authorId: "author123",
@@ -241,59 +242,53 @@ describe("uniqueRowConfig", () => {
 			// Patch with same slug value (updating same document)
 			await t.run(async (ctx) => {
 				await expect(
-					patch(ctx, "posts", postId, { slug: "my-post", title: "New Title" })
+					wrapDb(ctx).db.patch("posts", postId, { slug: "my-post", title: "New Title" })
 				).resolves.not.toThrow();
 			});
 		});
 	});
 
-	describe("onFail callback", () => {
-		it("calls onFail with existing data details", async () => {
+	describe("conflict details", () => {
+		it("puts the existing row's id and the index in the error data", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
 			});
 
-			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+			const existingId = await t.run(async (ctx) =>
+				wrapDb(ctx).db.insert("posts", {
 					title: "Original Post",
 					slug: "my-post",
 					authorId: "author123",
-				});
-			});
+				})
+			);
 
-			let onFailCalled = false;
-			let existingData: any = null;
-
-			await t.run(async (ctx) => {
-				try {
-					await insert(
-						ctx,
-						"posts",
-						{
-							title: "Duplicate Post",
-							slug: "my-post",
-							authorId: "author123",
-						},
-						{
-							onFail: (args) => {
-								onFailCalled = true;
-								existingData = args.uniqueRow?.existingData;
-							},
+			const error = await t.run(async (ctx) =>
+				wrapDb(ctx)
+					.db.insert("posts", {
+						title: "Duplicate Post",
+						slug: "my-post",
+						authorId: "author123",
+					})
+					.then(
+						() => null,
+						(e: unknown) => {
+							expect(e).toBeInstanceOf(ConvexError);
+							return (e as ConvexError<UniqueRowErrorData>).data;
 						}
-					);
-				} catch {
-					// Expected to throw
-				}
-			});
+					)
+			);
 
-			expect(onFailCalled).toBe(true);
-			expect(existingData).toBeDefined();
-			expect(existingData?.slug).toBe("my-post");
-			expect(existingData?.authorId).toBe("author123");
+			expect(error).toMatchObject({
+				code: "UNIQUE_ROW_VERIFICATION_ERROR",
+				tableName: "posts",
+				index: "by_author_slug",
+				columns: ["authorId", "slug"],
+				existingId,
+			});
 		});
 	});
 
@@ -301,7 +296,7 @@ describe("uniqueRowConfig", () => {
 		it("allows operations on tables without uniqueRow config", async () => {
 			const t = convexTest(schema, modules);
 
-			const { insert } = verifyConfig(schema, {
+			const { wrapDb } = verifyConfig(schema, {
 				uniqueRow: {
 					posts: ["by_author_slug"],
 				},
@@ -309,14 +304,14 @@ describe("uniqueRowConfig", () => {
 
 			// Users table has no uniqueRow config
 			await t.run(async (ctx) => {
-				const id1 = await insert(ctx, "users", {
+				const id1 = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
 				expect(id1).toBeDefined();
 
 				// Duplicate data allowed since no uniqueRow config
-				const id2 = await insert(ctx, "users", {
+				const id2 = await wrapDb(ctx).db.insert("users", {
 					email: "alice@example.com",
 					username: "alice",
 				});
@@ -333,7 +328,7 @@ describe("uniqueRowConfig", () => {
 				posts: ["by_author_slug"],
 			};
 
-			const { insert, verify, config } = verifyConfig(schema, {
+			const { wrapDb, verify, config } = verifyConfig(schema, {
 				uniqueRow,
 			});
 
@@ -341,7 +336,7 @@ describe("uniqueRowConfig", () => {
 
 			let postId: any;
 			await t.run(async (ctx) => {
-				postId = await insert(ctx, "posts", {
+				postId = await wrapDb(ctx).db.insert("posts", {
 					title: "Original",
 					slug: "original",
 					authorId: "author123",

@@ -1,8 +1,8 @@
 # Add convex-verify to an existing Convex app
 
-This app already has data, and mutations that call `ctx.db` directly. The work is to move those writes onto the helpers one table at a time, and to make sure the existing data fits each rule before the rule is turned on.
+This app already has data, and mutations that call `ctx.db` directly. The work is to put every mutation on a wrapped `ctx.db`, then turn rules on one at a time, making sure the existing data fits each rule first.
 
-Read [new-project.md](new-project.md) first for how the config and helpers look. This guide covers what's different when there's history.
+Read [new-project.md](new-project.md) first for how the config and `convex/functions.ts` look. This guide covers what's different when there's history.
 
 ## 1. Inventory the writes
 
@@ -10,7 +10,7 @@ Read [new-project.md](new-project.md) first for how the config and helpers look.
 rg -n "db\.(insert|patch|replace)\(" convex/
 ```
 
-It finds helpers that take a `db`, a destructured `const { db } = ctx`, and writes in `internalMutation`s, seeds and migrations under `convex/`. It misses:
+It finds helper functions that take a `db`, a destructured `const { db } = ctx`, and writes in `internalMutation`s, seeds and migrations under `convex/`. It misses:
 
 - a writer under another name (`writer.insert(`) or destructured methods (`const { insert } = ctx.db`);
 - calls split across lines or with type arguments (`db.insert<"posts">(`);
@@ -24,12 +24,12 @@ For each table, list:
 - whether it's product code or a one-off path (seed, import, migration, admin);
 - which columns it sets.
 
-That list tells you which rules each table can take, and which call sites need a `dangerously*` helper.
+That list tells you which rules each table can take, and which call sites need `ctx.dangerously*` or `ctx.unverified*`.
 
-## 2. Install and start with an empty config
+## 2. Install, wrap `ctx.db`, and start with an empty config
 
 ```bash
-npm install convex-verify
+npm install convex-verify convex-helpers
 ```
 
 ```ts
@@ -37,22 +37,22 @@ npm install convex-verify
 import { verifyConfig } from "convex-verify";
 import schema from "./schema";
 
-export const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace } = verifyConfig(schema, {});
+export const { wrapDb } = verifyConfig(schema, {});
 ```
 
-With no rules, `insert`, `patch` and `replace` behave like `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. They also check that a patched or replaced id belongs to the named table. That lets you switch call sites over before any rule exists:
+Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app already wraps its mutations (Triggers, row-level security), put `wrapDb` innermost: `triggers.wrapDB(wrapDb(ctx))`, as in [SKILL.md](../SKILL.md#with-triggers).
+
+Then change every file's `mutation` / `internalMutation` import from `./_generated/server` to `./functions`, and every helper function's `MutationCtx` too. With no rules, the wrapped `ctx.db` behaves like Convex's, so you can switch everything over before any rule exists. A few things change:
 
 | Before | After |
 | --- | --- |
-| `ctx.db.insert("posts", data)` | `insert(ctx, "posts", data)` |
-| `ctx.db.patch(id, data)` or `ctx.db.patch("posts", id, data)` | `patch(ctx, "posts", id, data)` |
-| `ctx.db.replace(id, doc)` or `ctx.db.replace("posts", id, doc)` | `replace(ctx, "posts", id, doc)` |
+| `ctx.db.patch(id, data)` | `ctx.db.patch("posts", id, data)`: the id-only forms are refused |
+| `ctx.db.replace(id, doc)` / `ctx.db.delete(id)` | `ctx.db.replace("posts", id, doc)` / `ctx.db.delete("posts", id)` |
+| a helper function that takes `db` | takes `ctx: MutationCtx` from `./functions`: value functions read `ctx.auth`, and the escape hatches live on `ctx` |
 
-**Or wrap `ctx.db` instead.** If the app's mutations can come from a custom `mutation` (convex-helpers `customMutation`), set up `convex/functions.ts` as in the skill's "Verified `ctx.db`" section and change each file's `mutation` / `internalMutation` import to `./functions`. Every `ctx.db` write then goes through the rules, with no call sites to rewrite, except id-only calls (`ctx.db.patch(id, data)`), which must name the table. With the empty config nothing behaves differently yet. If the app already wraps its mutations (Triggers, row-level security), put `wrapDb` innermost: `triggers.wrapDB(wrapDb(ctx))`.
+A patch, replace or delete also checks that the id belongs to the named table.
 
-The helpers need the whole mutation `ctx`, not only `ctx.db`, because value functions read `ctx.auth`. Change helper functions that take `db` to take `ctx: MutationCtx` (from `./_generated/server`).
-
-The helpers write through the `ctx.db` you pass in. A `ctx` whose `db` is wrapped still works the same way: one from `customMutation`, or one wrapped by convex-helpers Triggers.
+Without convex-helpers, call `const verified = wrapDb(ctx)` at the top of each mutation handler and write through `verified.db` instead.
 
 Run the typecheck and the tests. Nothing should behave differently yet.
 
@@ -114,24 +114,24 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
 `value` only fills new inserts. It never backfills existing documents.
 
 - **The column is already in the schema and every document has it:** add the `value`. Callers may now leave the column out.
-- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `dangerouslyPatch`, since `patch` refuses those columns. `dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history.
+- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `ctx.dangerouslyPatch`, since `ctx.db.patch` refuses those columns. `ctx.dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history. To write exactly the backfilled column and nothing else, use `ctx.unverifiedPatch`.
 
 ### `managedByConfigOnly`
 
-TypeScript lists every call site that passes the column, including objects forwarded whole, as `not assignable to type 'ManagedColumnBlocked'`. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `dangerouslyInsert` or `dangerouslyPatch`.
+TypeScript lists every call site that passes the column, including objects forwarded whole, as `not assignable to type 'ManagedColumnBlocked'`. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `ctx.dangerouslyInsert` or `ctx.dangerouslyPatch`.
 
 Existing documents keep their values. A managed column that isn't frozen, such as `updatedAt`, is rewritten on the document's next patch.
 
 ### `frozen`
 
-TypeScript lists every `patch` that passes the column, including objects forwarded whole (`patch(ctx, "posts", id, args)`), as `not assignable to type 'FrozenColumnBlocked'`. It can't see a literal `{ orgId: undefined }`, which the runtime still refuses. Decide for each one:
+TypeScript lists every patch that passes the column, including objects forwarded whole (`ctx.db.patch("posts", id, args)`), as `not assignable to type 'FrozenColumnBlocked'`. It can't see a literal `{ orgId: undefined }`, which the runtime still refuses. Decide for each one:
 
 - **A product feature changes the column:** the column isn't really frozen. Ask the user before freezing it.
-- **An admin or migration path changes it on purpose:** use `dangerouslyPatch`.
+- **An admin or migration path changes it on purpose:** use `ctx.dangerouslyPatch`.
 - **The value is just passed along unchanged** (a form that sends the whole object, for example): stop sending the column. Passing it is refused, even when it's equal to the stored value or `undefined`.
 
 ## 4. Lock it in
 
-- Every configured table is written only through the helpers. Run the `rg` search from step 1 again. Leave a short comment on any direct write you keep on purpose, such as a migration.
+- Every mutation comes from `./functions`: `rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/` finds only `functions.ts`. Every `ctx.unverified*` call has a comment that says why. Add the ESLint rules from the README's "ESLint" section to keep it that way.
 - Add a test per rule, as in [new-project.md](new-project.md#test-it). For uniqueness, also test that a row which is already a duplicate can still be patched on fields outside the index.
 - Clients that showed errors from your own checks may now get `ConvexError` codes from convex-verify instead. See [SKILL.md](../SKILL.md#errors).

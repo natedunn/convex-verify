@@ -18,13 +18,13 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeEmail],
 		});
 
 		let insertedId: any;
 		await t.run(async (ctx) => {
-			insertedId = await insert(ctx, "users", {
+			insertedId = await wrapDb(ctx).db.insert("users", {
 				email: "ALICE@EXAMPLE.COM",
 				username: "alice",
 			});
@@ -58,13 +58,13 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [lowercaseEmail, addDefaultUsername],
 		});
 
 		let insertedId: any;
 		await t.run(async (ctx) => {
-			insertedId = await insert(ctx, "users", {
+			insertedId = await wrapDb(ctx).db.insert("users", {
 				email: "BOB@EXAMPLE.COM",
 				username: "",
 			});
@@ -94,20 +94,20 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeEmail],
 		});
 
 		let userId: any;
 		await t.run(async (ctx) => {
-			userId = await insert(ctx, "users", {
+			userId = await wrapDb(ctx).db.insert("users", {
 				email: "alice@example.com",
 				username: "alice",
 			});
 		});
 
 		await t.run(async (ctx) => {
-			await patch(ctx, "users", userId, { email: "ALICE@UPDATED.COM" });
+			await wrapDb(ctx).db.patch("users", userId, { email: "ALICE@UPDATED.COM" });
 		});
 
 		await t.run(async (ctx) => {
@@ -128,13 +128,13 @@ describe("extensions can transform data", () => {
 			return { ...data, username: normalized };
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeAndValidate],
 		});
 
 		let userId: any;
 		await t.run(async (ctx) => {
-			userId = await insert(ctx, "users", {
+			userId = await wrapDb(ctx).db.insert("users", {
 				email: "alice@example.com",
 				username: "  Alice  ",
 			});
@@ -147,7 +147,7 @@ describe("extensions can transform data", () => {
 
 		await t.run(async (ctx) => {
 			await expect(
-				insert(ctx, "users", {
+				wrapDb(ctx).db.insert("users", {
 					email: "b@example.com",
 					username: "b",
 				}),
@@ -167,13 +167,13 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [asyncTransform],
 		});
 
 		let userId: any;
 		await t.run(async (ctx) => {
-			userId = await insert(ctx, "users", {
+			userId = await wrapDb(ctx).db.insert("users", {
 				email: "ASYNC@EXAMPLE.COM",
 				username: "asyncuser",
 			});
@@ -196,7 +196,7 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeEmail],
 			uniqueColumn: {
 				users: ["by_email"],
@@ -204,7 +204,7 @@ describe("extensions can transform data", () => {
 		});
 
 		await t.run(async (ctx) => {
-			await insert(ctx, "users", {
+			await wrapDb(ctx).db.insert("users", {
 				email: "alice@example.com",
 				username: "alice",
 			});
@@ -212,7 +212,7 @@ describe("extensions can transform data", () => {
 
 		await t.run(async (ctx) => {
 			await expect(
-				insert(ctx, "users", {
+				wrapDb(ctx).db.insert("users", {
 					email: " ALICE@EXAMPLE.COM ",
 					username: "alice-2",
 				}),
@@ -231,7 +231,7 @@ describe("extensions can transform data", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeSlug],
 			uniqueRow: {
 				posts: ["by_author_slug"],
@@ -239,7 +239,7 @@ describe("extensions can transform data", () => {
 		});
 
 		await t.run(async (ctx) => {
-			await insert(ctx, "posts", {
+			await wrapDb(ctx).db.insert("posts", {
 				title: "First",
 				slug: "hello-world",
 				authorId: "author1",
@@ -248,7 +248,7 @@ describe("extensions can transform data", () => {
 
 		await t.run(async (ctx) => {
 			await expect(
-				insert(ctx, "posts", {
+				wrapDb(ctx).db.insert("posts", {
 					title: "Duplicate",
 					slug: " Hello-World ",
 					authorId: "author1",

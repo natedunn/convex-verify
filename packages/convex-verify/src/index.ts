@@ -27,9 +27,11 @@ export type {
 	// Data model helpers
 	DataModelForSchema,
 	MutationCtxForSchema,
-	// OnFail types
-	OnFailArgs,
-	OnFailCallback,
+	// Uniqueness error data
+	UniqueColumnConflict,
+	UniqueRowConflict,
+	UniqueColumnErrorData,
+	UniqueRowErrorData,
 	// Config data types
 	ColumnValueCtx,
 	ColumnValue,

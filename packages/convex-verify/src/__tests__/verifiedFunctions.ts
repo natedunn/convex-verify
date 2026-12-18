@@ -81,6 +81,11 @@ export const moveOrgOnPurpose = mutation({
 	handler: (ctx, args) => ctx.dangerouslyPatch("posts", args.id, { orgId: args.orgId }),
 });
 
+export const importPostUnverified = mutation({
+	args: { title: v.string(), slug: v.string(), orgId: v.string(), updatedAt: v.number() },
+	handler: (ctx, args) => ctx.unverifiedInsert("posts", { ...args, authorId: "author-1" }),
+});
+
 export const replacePost = mutation({
 	args: { id: v.id("posts"), title: v.string(), slug: v.string() },
 	handler: (ctx, args) =>
