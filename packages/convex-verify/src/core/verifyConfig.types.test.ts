@@ -306,9 +306,25 @@ function assertInlineVerifyConfigTypes(
 		},
 	});
 
+	// A row is the same document only when it is the patched one, so there is no
+	// identifiers option, and uniqueColumn entries are plain index names.
 	void verifyConfig(schema, {
 		uniqueColumn: {
-			users: [{ index: 'by_email', identifiers: ['clerkId'] }],
+			// @ts-expect-error uniqueColumn takes index names only
+			users: [{ index: 'by_email' }],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			// @ts-expect-error identifiers was removed
+			posts: [{ index: 'by_author_slug', identifiers: ['authorId'] }],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			posts: ['by_author_slug', { index: 'by_author_slug', queryExistingWithNullish: true }],
 		},
 	});
 

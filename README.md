@@ -230,22 +230,9 @@ const { verify } = verifyConfig(schema, {
 });
 ```
 
-### With Options
+### What counts as a conflict
 
-```ts
-const { verify } = verifyConfig(schema, {
-	uniqueRow: {
-		posts: [
-			{
-				index: "by_author_slug",
-				identifiers: ["_id", "authorId"], // Fields that identify "same document"
-			},
-		],
-	},
-});
-```
-
-The `identifiers` option controls which fields are checked when determining if a conflicting row is actually the same document during a patch. `_id` is always included. On insert, every matching row is a conflict.
+On `insert()`, every other row with the same values is a conflict. On `patch()`, the row you're patching doesn't conflict with itself; every other row with the same values does. There's nothing to configure: a row is the same document only when its `_id` is the patched id. This applies to `uniqueColumn` too.
 
 ### Missing and `null` values
 
@@ -294,18 +281,7 @@ users: defineTable({
 
 TypeScript only accepts one-field indexes here (and indexes with two or more fields in `uniqueRow`). Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules.
 
-### With Options
-
-```ts
-const { verify } = verifyConfig(schema, {
-	uniqueColumn: {
-		users: [
-			"by_username",
-			{ index: "by_email", identifiers: ["_id", "clerkId"] },
-		],
-	},
-});
-```
+`uniqueColumn` has no options, so each entry is just an index name.
 
 ### Direct Verifier Calls
 

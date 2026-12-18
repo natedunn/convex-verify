@@ -19,7 +19,6 @@ import {
 	ColumnsVerifyFn,
 	DataModelForSchema,
 	UniqueColumnConfigData,
-	UniqueColumnConfigOptions,
 	UniqueVerifyFn,
 	UniqueRowConfigData,
 	UniqueRowConfigOptions,
@@ -263,25 +262,13 @@ const findConflict = async ({
 };
 
 /**
- * Builds the predicate that decides whether an existing row is the document
- * being written, from the configured identifiers. `_id` matches the patched id;
- * any other identifier matches when the existing row and the payload both have
- * the same value for it.
+ * Decides whether an existing row is the document being written. On insert no
+ * row is; on patch only the patched row is, matched by its `_id`.
  */
 const sameDocumentMatcher =
-	(identifiers: string[], patchId: string | undefined, data: Record<string, unknown>) =>
+	(operation: 'insert' | 'patch', patchId: string | undefined) =>
 	(doc: AnyDoc) =>
-		identifiers.some((identifier) => {
-			if (identifier === '_id') {
-				return patchId !== undefined && doc._id === patchId;
-			}
-
-			return (
-				doc[identifier] !== undefined &&
-				data[identifier] !== undefined &&
-				doc[identifier] === data[identifier]
-			);
-		});
+		operation === 'patch' && patchId !== undefined && doc._id === patchId;
 
 const parseUniqueVerifyArgs = (args: any[]) =>
 	args.length === 3
@@ -340,7 +327,7 @@ export const buildUniqueRowVerifier = <
 		let currentDoc: AnyDoc | null | undefined;
 
 		for (const indexInfo of indexesData) {
-			const { name, fields, identifiers, queryExistingWithNullish } = indexInfo;
+			const { name, fields, queryExistingWithNullish } = indexInfo;
 
 			if (fields.length < 2) {
 				uniqueRowError(
@@ -389,11 +376,7 @@ export const buildUniqueRowVerifier = <
 				tableName,
 				index: name,
 				columns: columnData,
-				// On insert, any row with the same values is a conflict.
-				isSameDocument:
-					operation === 'insert'
-						? () => false
-						: sameDocumentMatcher(identifiers, patchId, data),
+				isSameDocument: sameDocumentMatcher(operation, patchId),
 			});
 
 			if (!existing) {
@@ -445,18 +428,17 @@ export const buildUniqueColumnVerifier = <
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
-		const indexesData = constructIndexData<
-			S,
-			DataModel,
-			typeof tableName,
-			UniqueColumnConfigOptions
-		>(schema, tableName, config);
+		const indexesData = constructIndexData<S, DataModel, typeof tableName>(
+			schema,
+			tableName,
+			config,
+		);
 
 		if (!indexesData) {
 			return data;
 		}
 
-		for (const { name, fields, identifiers } of indexesData) {
+		for (const { name, fields } of indexesData) {
 			// The column is read from the schema rather than guessed from the index
 			// name, so `by_userEmail` on ["email"] works.
 			if (fields.length !== 1) {
@@ -477,11 +459,7 @@ export const buildUniqueColumnVerifier = <
 				tableName,
 				index: name,
 				columns: [{ column: columnName, value }],
-				// On insert, any row with the same value is a conflict.
-				isSameDocument:
-					operation === 'insert'
-						? () => false
-						: sameDocumentMatcher(identifiers, patchId, data),
+				isSameDocument: sameDocumentMatcher(operation, patchId),
 			});
 
 			if (!existing) {

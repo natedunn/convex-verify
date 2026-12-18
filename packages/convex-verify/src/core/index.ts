@@ -39,7 +39,6 @@ export type {
 	ColumnRule,
 	ColumnsConfigData,
 	// Index-based config types
-	IndexConfigBaseOptions,
 	IndexConfigEntry,
 	NormalizedIndexConfig,
 	SystemIndexName,
@@ -51,7 +50,6 @@ export type {
 	UniqueRowConfigEntry,
 	UniqueRowConfigData,
 	// UniqueColumn types
-	UniqueColumnConfigOptions,
 	UniqueColumnConfigEntry,
 	UniqueColumnConfigData,
 	// VerifyConfig types

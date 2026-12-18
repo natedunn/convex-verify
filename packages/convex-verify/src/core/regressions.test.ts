@@ -113,14 +113,13 @@ describe("uniqueColumn (review fixes)", () => {
 		});
 	});
 
-	it("treats every matching row as a conflict on insert, even with custom identifiers", async () => {
+	it("treats every matching row as a conflict on insert", async () => {
 		const t = convexTest(schema, modules);
-		const { insert } = verifyConfig(schema, {
-			uniqueColumn: { users: [{ index: "by_email", identifiers: ["clerkId"] }] },
-		});
+		const { insert } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
 
 		await t.run(async (ctx) => {
 			await insert(ctx, "users", { email: "a@x.com", username: "a", clerkId: "c1" });
+			// Same clerkId: still a second row with the same email, so a conflict.
 			const error = await insert(ctx, "users", {
 				email: "a@x.com",
 				username: "a2",
@@ -129,9 +128,45 @@ describe("uniqueColumn (review fixes)", () => {
 			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
 		});
 	});
+
+	it("on patch, only the patched row counts as the same document", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "users", { email: "a@x.com", username: "a", clerkId: "c1" });
+			const other = await insert(ctx, "users", { email: "b@x.com", username: "b", clerkId: "c1" });
+
+			// Sharing clerkId with the row that holds the email doesn't make it the same document.
+			const error = await patch(ctx, "users", other, { email: "a@x.com", clerkId: "c1" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+
+			// Writing its own value back is fine.
+			await patch(ctx, "users", other, { email: "b@x.com" });
+		});
+	});
 });
 
 describe("uniqueRow", () => {
+	it("on patch, a row sharing other fields is still a conflict", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, { uniqueRow: { posts: ["by_author_slug"] } });
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "posts", { title: "One", slug: "hello", authorId: "alice" });
+			const second = await insert(ctx, "posts", { title: "Two", slug: "world", authorId: "alice" });
+
+			const error = await patch(ctx, "posts", second, { authorId: "alice", slug: "hello" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+
+			await patch(ctx, "posts", second, { authorId: "alice", slug: "world", title: "Two!" });
+		});
+	});
+
 	it("enforces an index that includes a nested field", async () => {
 		const t = convexTest(schema, modules);
 		const { insert, patch } = verifyConfig(schema, {

@@ -146,10 +146,6 @@ export type ColumnsConfigData<DM extends DMGeneric> = {
 // Index-Based Config Types
 // =============================================================================
 
-export type IndexConfigBaseOptions = {
-	identifiers?: string[];
-};
-
 /**
  * Index names Convex creates on every table. They can't back a uniqueness rule:
  * `_id` is already unique and `_creationTime` isn't a user field.
@@ -184,50 +180,37 @@ export type MultiFieldIndexName<DM extends DMGeneric, K extends keyof DM> = Excl
 	SingleFieldIndexName<DM, K>
 >;
 
+/**
+ * A uniqueness entry: an index name, or `{ index, ...options }` when the rule
+ * takes options. A row only counts as "the same document" when it is the one
+ * being patched (its `_id` is the patch id), so there is nothing to configure
+ * for that.
+ */
 export type IndexConfigEntry<
 	DM extends DMGeneric,
 	K extends keyof DM,
-	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
+	Options extends object = {},
 	IndexName extends PropertyKey = UserIndexName<DM, K>,
-> =
-	| IndexName
-	| ({
-			index: IndexName;
-			identifiers?: (keyof NamedTableInfo<DM, K>['document'])[];
-	  } & Omit<Options, 'identifiers'>);
+> = IndexName | ({ index: IndexName } & Options);
 
-export type NormalizedIndexConfig<Options extends IndexConfigBaseOptions = IndexConfigBaseOptions> =
-	{
-		index: string;
-		identifiers: string[];
-	} & Omit<Options, 'identifiers'>;
+export type NormalizedIndexConfig<Options extends object = {}> = { index: string } & Options;
 
-export function normalizeIndexConfigEntry<
-	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
->(
-	entry: string | ({ index: string; identifiers?: string[] } & Omit<Options, 'identifiers'>),
-	defaultIdentifiers: string[] = ['_id']
+export function normalizeIndexConfigEntry<Options extends object = {}>(
+	entry: string | ({ index: string } & Options),
 ): NormalizedIndexConfig<Options> {
 	if (typeof entry === 'string') {
-		return {
-			index: entry,
-			identifiers: defaultIdentifiers,
-		} as NormalizedIndexConfig<Options>;
+		return { index: entry } as NormalizedIndexConfig<Options>;
 	}
 
-	const { index, identifiers, ...rest } = entry;
-	return {
-		index: String(index),
-		identifiers: identifiers?.map(String) ?? defaultIdentifiers,
-		...rest,
-	} as NormalizedIndexConfig<Options>;
+	const { index, ...rest } = entry;
+	return { ...rest, index: String(index) } as NormalizedIndexConfig<Options>;
 }
 
 // =============================================================================
 // UniqueRow Config Types
 // =============================================================================
 
-export type UniqueRowConfigOptions = IndexConfigBaseOptions & {
+export type UniqueRowConfigOptions = {
 	/**
 	 * By default a row is only checked when every field of the index has a
 	 * value, so rows with a missing (`undefined`) or `null` field never
@@ -253,14 +236,13 @@ export type UniqueRowConfigData<DM extends DMGeneric> = {
 // UniqueColumn Config Types
 // =============================================================================
 
-export type UniqueColumnConfigOptions = IndexConfigBaseOptions;
-
-/** `uniqueColumn` takes one-field indexes; use `uniqueRow` for a combination of fields. */
-export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
+/**
+ * `uniqueColumn` takes the names of one-field indexes; use `uniqueRow` for a
+ * combination of fields. It has no options, so an entry is just the name.
+ */
+export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = SingleFieldIndexName<
 	DM,
-	K,
-	UniqueColumnConfigOptions,
-	SingleFieldIndexName<DM, K>
+	K
 >;
 
 export type UniqueColumnConfigData<DM extends DMGeneric> = {

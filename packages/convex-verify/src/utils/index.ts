@@ -10,6 +10,5 @@ export {
 export { normalizeIndexConfigEntry } from '../core/types';
 export type {
 	NormalizedIndexConfig,
-	IndexConfigBaseOptions,
 	IndexConfigEntry,
 } from '../core/types';

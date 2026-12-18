@@ -64,7 +64,6 @@ export type {
 	UniqueRowConfigOptions,
 	UniqueColumnConfigData,
 	UniqueColumnConfigEntry,
-	UniqueColumnConfigOptions,
 	SystemIndexName,
 	UserIndexName,
 	SingleFieldIndexName,
@@ -77,4 +76,4 @@ export type {
 
 export { getTableIndexes, constructColumnData, constructIndexData } from './utils';
 export { normalizeIndexConfigEntry } from './utils';
-export type { NormalizedIndexConfig, IndexConfigBaseOptions, IndexConfigEntry } from './utils';
+export type { NormalizedIndexConfig, IndexConfigEntry } from './utils';
