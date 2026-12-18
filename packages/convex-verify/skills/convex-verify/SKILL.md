@@ -121,6 +121,39 @@ export type MutationCtx = CustomCtx<typeof mutation>;
 
 Keep the order: `triggers.wrapDB(wrapDb(ctx))`. If you swap it, writes made inside triggers skip the rules. The README's "ESLint" section has rules that block raw `mutation` imports and make each escape hatch carry a reason. Add them.
 
+## Bulk writes
+
+There's no `insertMany`: loop over `ctx.db.insert` in one mutation. The mutation is one transaction, so it's all or nothing, and each row's uniqueness check sees the rows inserted before it. Don't build an in-memory duplicate check or a batch helper around it.
+
+Each verified insert reads the database once for each `uniqueColumn` and `uniqueRow` index on its table, plus what value functions, extensions and Triggers read. Convex allows 4,096 index reads per mutation, so two unique indexes fit about 2,000 rows. Past the limit, Convex throws `Too many index ranges read in a single function execution` and writes nothing. For bigger jobs, insert until the budget runs low and reschedule with the rest:
+
+```ts
+// convex/users.ts
+import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import { internalMutation } from "./functions";
+
+const userRow = v.object({ email: v.string(), username: v.string() });
+
+export const importUsers = internalMutation({
+	args: { rows: v.array(userRow) },
+	handler: async (ctx, { rows }) => {
+		let inserted = 0;
+		for (const row of rows) {
+			const { databaseQueries } = await ctx.meta.getTransactionMetrics();
+			if (databaseQueries.remaining < 100) break;
+			await ctx.db.insert("users", row);
+			inserted++;
+		}
+		if (inserted < rows.length) {
+			await ctx.scheduler.runAfter(0, internal.users.importUsers, { rows: rows.slice(inserted) });
+		}
+	},
+});
+```
+
+Keep the margin (`100`) above what one row reads. Each batch commits on its own: tell the user the job is no longer all or nothing. `npx convex import` and dashboard edits skip convex-verify entirely (no values, no rules, no uniqueness), so import through a mutation like this when the rules matter.
+
 ## Hard rules
 
 1. **Route every write to a configured table through a wrapped `ctx`:** `ctx.db` in a mutation from `./functions`. A raw `mutation` from `./_generated/server`, or any unwrapped `ctx.db`, skips the rules. Never import `mutation`, `internalMutation` or `MutationCtx` from `./_generated/server` outside `convex/functions.ts`.

@@ -422,6 +422,74 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 ---
 
+## Bulk writes
+
+There's no `insertMany`. A loop over `ctx.db.insert` in one mutation already does what it would:
+
+```ts
+// convex/users.ts
+import { v } from "convex/values";
+import { internalMutation } from "./functions";
+
+const userRow = v.object({ email: v.string(), username: v.string() });
+
+export const insertUsers = internalMutation({
+	args: { rows: v.array(userRow) },
+	handler: async (ctx, { rows }) => {
+		for (const row of rows) {
+			await ctx.db.insert("users", row);
+		}
+	},
+});
+```
+
+- **All or nothing.** A mutation is one transaction. If any row fails a rule, or is a duplicate, no row is written.
+- **Duplicates inside the batch are caught.** Each row's uniqueness check sees the rows inserted before it in the same mutation.
+- **A batch that's too big fails cleanly.** Convex allows 4,096 index reads per mutation. Past that, Convex throws `Too many index ranges read in a single function execution` and writes nothing.
+
+### What a row costs
+
+Each verified insert reads the database once for each `uniqueColumn` and `uniqueRow` index on its table. Value functions, extensions and Triggers add their own reads. `users` above has two unique indexes, so one mutation fits about 2,000 rows. Without convex-verify, the same insert reads nothing.
+
+### Bigger jobs: batch and reschedule
+
+For more rows than one mutation fits, insert until the read budget runs low, then schedule the same mutation with the rest. This is Convex's own pattern, and it works unchanged on the verified `ctx.db`:
+
+```ts
+// convex/users.ts
+import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import { internalMutation } from "./functions";
+
+const userRow = v.object({ email: v.string(), username: v.string() });
+
+export const importUsers = internalMutation({
+	args: { rows: v.array(userRow) },
+	handler: async (ctx, { rows }) => {
+		let inserted = 0;
+		for (const row of rows) {
+			const { databaseQueries } = await ctx.meta.getTransactionMetrics();
+			if (databaseQueries.remaining < 100) break;
+			await ctx.db.insert("users", row);
+			inserted++;
+		}
+		if (inserted < rows.length) {
+			await ctx.scheduler.runAfter(0, internal.users.importUsers, { rows: rows.slice(inserted) });
+		}
+	},
+});
+```
+
+Keep the margin (`100` here) above what one row reads, counting your value functions, extensions and Triggers.
+
+Each batch commits on its own, so the job is no longer all or nothing. A duplicate in the third batch stops the job and leaves the first two batches written.
+
+### Writes that skip convex-verify
+
+`npx convex import`, the dashboard's data editor, and any mutation that doesn't use the wrapped ctx write straight to the database. No values are filled, no column rule runs, and nothing is checked for uniqueness. When the rules matter, import through a mutation like the ones above.
+
+---
+
 ## Upgrading from 1.x
 
 The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-1x.md) walks through it step by step, including the 1.0 wrapper API (`uniqueRowConfig(...)`, `plugins`, `createValidatePlugin`). It's written for agents but reads fine for people.
