@@ -11,6 +11,9 @@ import {
 	SchemaDefinition,
 	TableNamesInDataModel,
 	WithoutSystemFields,
+	GenericDatabaseWriter,
+	GenericDataModel,
+	WithOptionalSystemFields,
 } from 'convex/server';
 import { GenericId } from 'convex/values';
 
@@ -473,6 +476,139 @@ export type DangerousPatchInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
 > = Partial<DocFor<S, TN>>;
+
+// =============================================================================
+// Verified db (wrapDb)
+// =============================================================================
+
+/**
+ * `ctx.db` after `wrapDb(ctx)`: reads are Convex's own; `insert`, `patch` and
+ * `replace` run the rules and are typed like `insert()`, `patch()` and
+ * `replace()`. Every write takes the table name.
+ */
+export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boolean>, VC> = Omit<
+	GenericDatabaseWriter<DataModelForSchema<S>>,
+	'insert' | 'patch' | 'replace' | 'delete'
+> & {
+	/**
+	 * Inserts a document through the rules. Columns with a `value` are optional;
+	 * `managedByConfigOnly` columns can't be passed: use `ctx.dangerouslyInsert()`.
+	 */
+	insert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		value: InsertInput<S, VC, TN>,
+	): Promise<GenericId<TN>>;
+	/**
+	 * Patches a document through the rules. `frozen` and `managedByConfigOnly`
+	 * columns can't be passed: use `ctx.dangerouslyPatch()`.
+	 */
+	patch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: PatchInput<S, VC, TN>,
+	): Promise<void>;
+	/**
+	 * Replaces a document through the rules: plain columns you leave out are
+	 * removed, frozen columns keep their stored value. To pass a `frozen` or
+	 * `managedByConfigOnly` column, use `ctx.dangerouslyReplace()`.
+	 */
+	replace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: ReplaceInput<S, VC, TN>,
+	): Promise<void>;
+	/** Deletes a document. The id must belong to the named table. */
+	delete<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+	): Promise<void>;
+} & ConvexWriterCompatibility<DataModelForSchema<S>>;
+
+/**
+ * The `this` type of the compatibility overloads below. No ctx.db has it, so
+ * they can't be called; the error names this type if TypeScript reports them.
+ */
+export type ConvexCompatibilityOnly = {
+	readonly "convex-verify: this overload only lets a verified ctx.db stand in where Convex's own db type is expected (Triggers, helpers typed with MutationCtx). It can't be called: use the overload above.": never;
+};
+
+/**
+ * Overloads with Convex's own signatures that can't be called (`this` is
+ * `ConvexCompatibilityOnly`). TypeScript ignores `this` when it checks one
+ * type against another, so they make a verified ctx.db assignable to Convex's
+ * `GenericDatabaseWriter`: a verified ctx can be passed to convex-helpers
+ * Triggers and to helpers typed with Convex's `MutationCtx`. Inside those,
+ * writes are typed as Convex's, and the rules still apply at runtime.
+ */
+type ConvexWriterCompatibility<DM extends GenericDataModel> = {
+	insert<TN extends TableNamesInDataModel<DM>>(
+		this: ConvexCompatibilityOnly,
+		tableName: TN,
+		value: WithoutSystemFields<DocumentByName<DM, TN>>,
+	): Promise<GenericId<TN>>;
+	patch<TN extends TableNamesInDataModel<DM>>(
+		this: ConvexCompatibilityOnly,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: Partial<DocumentByName<DM, TN>>,
+	): Promise<void>;
+	patch<TN extends TableNamesInDataModel<DM>>(
+		this: ConvexCompatibilityOnly,
+		id: GenericId<TN>,
+		value: Partial<DocumentByName<DM, TN>>,
+	): Promise<void>;
+	replace<TN extends TableNamesInDataModel<DM>>(
+		this: ConvexCompatibilityOnly,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: WithOptionalSystemFields<DocumentByName<DM, TN>>,
+	): Promise<void>;
+	replace<TN extends TableNamesInDataModel<DM>>(
+		this: ConvexCompatibilityOnly,
+		id: GenericId<TN>,
+		value: WithOptionalSystemFields<DocumentByName<DM, TN>>,
+	): Promise<void>;
+	delete(this: ConvexCompatibilityOnly, id: GenericId<TableNamesInDataModel<DM>>): Promise<void>;
+};
+
+/**
+ * The escape hatches on a verified ctx. Each writes exactly what you pass
+ * through `ctx.db`, so Triggers still run, with `managedByConfigOnly` and
+ * `frozen` lifted for that write. Extensions and uniqueness checks still run.
+ * Call them as methods of ctx (`ctx.dangerouslyPatch(...)`), not detached.
+ */
+export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
+	/** Inserts exactly what you pass, including `managedByConfigOnly` columns. */
+	dangerouslyInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		value: DangerousInsertInput<S, VC, TN>,
+	): Promise<GenericId<TN>>;
+	/**
+	 * Patches exactly what you pass, including `frozen` and `managedByConfigOnly`
+	 * columns. A managed column you leave out is still written from its `value`.
+	 */
+	dangerouslyPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: DangerousPatchInput<S, TN>,
+	): Promise<void>;
+	/**
+	 * Replaces with exactly what you pass, including `frozen` and
+	 * `managedByConfigOnly` columns. A frozen column you leave out keeps its
+	 * stored value; pass it as `undefined` to remove it.
+	 */
+	dangerouslyReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: DangerousReplaceInput<S, VC, TN>,
+	): Promise<void>;
+};
+
+/** The ctx `wrapDb(ctx)` returns: `ctx` with a verified `db` and the escape hatches. */
+export type VerifiedCtx<Ctx, S extends SchemaDefinition<GenericSchema, boolean>, VC> = Omit<
+	Ctx,
+	'db' | keyof VerifiedEscapeHatches<S, VC>
+> & { db: VerifiedDatabaseWriter<S, VC> } & VerifiedEscapeHatches<S, VC>;
 
 // =============================================================================
 // Direct Verify Input Types

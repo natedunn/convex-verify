@@ -219,6 +219,6 @@ Add one test per rule. Write the data that should be refused and assert the erro
 ## Checklist
 
 - [ ] Every index named in `uniqueColumn` and `uniqueRow` is in the schema.
-- [ ] Mutations call `insert`, `patch` and `replace` from `./verify`; `rg -n "db\.(insert|patch|replace)\(" convex/` shows nothing else for configured tables.
+- [ ] Mutations call `insert`, `patch` and `replace` from `./verify` (or use a verified `ctx.db`, as in the skill's "Verified `ctx.db`" section); `rg -n "db\.(insert|patch|replace)\(" convex/` shows nothing else for configured tables.
 - [ ] The typecheck passes with no casts on the helpers' arguments.
 - [ ] A test exists for each rule.
