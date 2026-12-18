@@ -28,6 +28,8 @@ export default defineSchema({
 		content: v.optional(v.string()),
 		status: v.optional(v.string()),
 		views: v.optional(v.number()),
+		orgId: v.optional(v.string()),
+		updatedAt: v.optional(v.number()),
 	})
 		.index("by_slug", ["slug"])
 		.index("by_author_slug", ["authorId", "slug"]),
@@ -46,4 +48,21 @@ export default defineSchema({
 	})
 		.index("by_org_name", ["orgId", "name"])
 		.index("by_org_code", ["orgId", "meta.code"]),
+
+	// Columns whose values are objects, records, arrays and `v.any()`.
+	settings: defineTable({
+		title: v.string(),
+		meta: v.object({ role: v.string(), level: v.number() }),
+		limits: v.record(v.string(), v.number()),
+		labels: v.array(v.string()),
+		extra: v.any(),
+	}),
+
+	// A union table: each member has its own columns.
+	events: defineTable(
+		v.union(
+			v.object({ kind: v.literal("click"), x: v.number(), createdBy: v.optional(v.string()) }),
+			v.object({ kind: v.literal("view"), page: v.string(), createdBy: v.optional(v.string()) }),
+		),
+	),
 });

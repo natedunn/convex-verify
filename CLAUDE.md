@@ -35,31 +35,35 @@ cd packages/convex-verify && pnpm vitest run src/plugins/uniqueRowConfig.test.ts
 
 The library uses a **two-phase execution model** for database operations:
 
-1. **Transform Phase** - Modifies data before validation (default values, protected-column stripping, custom extensions)
+1. **Transform Phase** - Modifies data before validation (column rules, custom extensions)
 2. **Validate Phase** - Checks data without modifying it (uniqueness constraints)
 
-The main entry point is `verifyConfig()` which creates type-safe `insert`, `patch`, and `dangerouslyPatch` functions.
+The main entry point is `verifyConfig()` which creates type-safe `insert`, `patch`, `dangerouslyInsert` and `dangerouslyPatch` functions.
+
+Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUMN_RULE_ERROR`) that names the rule and the escape hatch.
 
 ### Module Structure
 
 The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` is a demo app.
 
 - **`src/core/`** - Everything the package ships
-  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `dangerouslyPatch`, `verify`, `config`
-  - `builtins.ts` - Built-in verifiers: `defaultValues`, `protectedColumns`, `uniqueRow`, `uniqueColumn`
+  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `dangerouslyInsert`, `dangerouslyPatch`, `verify`, `config`
+  - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
   - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
   - `types.ts` - TypeScript types and type extraction helpers
 
 - **`src/utils/`** - Shared utilities
   - `helpers.ts` - Index and column data utilities (reads index fields from the schema)
 
-The test files in `src/configs/`, `src/plugins/` and `src/transforms/` test the built-ins through `verifyConfig`. The old wrapper helpers (`uniqueRowConfig()` etc.) were removed.
+The test files in `src/core/` and `src/plugins/` test the built-ins through `verifyConfig` (`columns.test.ts` covers column rules). The old wrapper helpers (`uniqueRowConfig()` etc.) were removed.
 
 ### Execution order
 
-- `insert()`: `defaultValues` → custom `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.insert`
-- `patch()`: protected-column strip → `extensions` → `uniqueRow` → `uniqueColumn` → strip again → `ctx.db.patch(tableName, id, value)`
-- `dangerouslyPatch()`: `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.patch(tableName, id, value)`
+- `insert()`: column rules → custom `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.insert`
+- `patch()`: column rules → `extensions` → frozen check (an extension can't set a frozen column) → `uniqueRow` → `uniqueColumn` → `ctx.db.patch(tableName, id, value)`
+- `dangerouslyInsert()` / `dangerouslyPatch()`: the same, with `managedByConfigOnly` and `frozen` lifted
+
+Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. Value functions get a read-only ctx (`auth`, `db.get`/`query`).
 
 Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation, patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
 
@@ -69,13 +73,12 @@ Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, i
 
 The library uses conditional types to modify input types based on configuration:
 - `MakeOptional<T, K>` - Makes keys K optional in T
-- `OptionalKeysForTable<VC, TN>` - Extracts which keys become optional from defaultValues
-- `ProtectedKeysForTable<VC, TN>` - Extracts which keys are protected from patching
+- `InsertInput` / `PatchInput` / `DangerousInsertInput` / `DangerousPatchInput` - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`
 
 ### Testing
 
 Tests use `convex-test` with Vitest in edge-runtime environment. Test schema and modules are in `src/__tests__/`:
-- `schema.ts` - Test schema with users, posts, comments, teams tables
+- `schema.ts` - Test schema with users, posts (including `orgId` and `updatedAt` for column rules), comments, teams tables
 - `modules.ts` - Module exports for convex-test
 
 Pattern for tests:

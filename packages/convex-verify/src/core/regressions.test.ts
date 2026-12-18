@@ -113,14 +113,13 @@ describe("uniqueColumn (review fixes)", () => {
 		});
 	});
 
-	it("treats every matching row as a conflict on insert, even with custom identifiers", async () => {
+	it("treats every matching row as a conflict on insert", async () => {
 		const t = convexTest(schema, modules);
-		const { insert } = verifyConfig(schema, {
-			uniqueColumn: { users: [{ index: "by_email", identifiers: ["clerkId"] }] },
-		});
+		const { insert } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
 
 		await t.run(async (ctx) => {
 			await insert(ctx, "users", { email: "a@x.com", username: "a", clerkId: "c1" });
+			// Same clerkId: still a second row with the same email, so a conflict.
 			const error = await insert(ctx, "users", {
 				email: "a@x.com",
 				username: "a2",
@@ -129,9 +128,45 @@ describe("uniqueColumn (review fixes)", () => {
 			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
 		});
 	});
+
+	it("on patch, only the patched row counts as the same document", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "users", { email: "a@x.com", username: "a", clerkId: "c1" });
+			const other = await insert(ctx, "users", { email: "b@x.com", username: "b", clerkId: "c1" });
+
+			// Sharing clerkId with the row that holds the email doesn't make it the same document.
+			const error = await patch(ctx, "users", other, { email: "a@x.com", clerkId: "c1" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
+
+			// Writing its own value back is fine.
+			await patch(ctx, "users", other, { email: "b@x.com" });
+		});
+	});
 });
 
 describe("uniqueRow", () => {
+	it("on patch, a row sharing other fields is still a conflict", async () => {
+		const t = convexTest(schema, modules);
+		const { insert, patch } = verifyConfig(schema, { uniqueRow: { posts: ["by_author_slug"] } });
+
+		await t.run(async (ctx) => {
+			await insert(ctx, "posts", { title: "One", slug: "hello", authorId: "alice" });
+			const second = await insert(ctx, "posts", { title: "Two", slug: "world", authorId: "alice" });
+
+			const error = await patch(ctx, "posts", second, { authorId: "alice", slug: "hello" }).catch(
+				(e) => e,
+			);
+			expect(error?.data?.code).toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+
+			await patch(ctx, "posts", second, { authorId: "alice", slug: "world", title: "Two!" });
+		});
+	});
+
 	it("enforces an index that includes a nested field", async () => {
 		const t = convexTest(schema, modules);
 		const { insert, patch } = verifyConfig(schema, {
@@ -232,11 +267,11 @@ describe("uniqueRow", () => {
 	});
 });
 
-describe("defaultValues", () => {
-	it("applies a default when the caller passes undefined explicitly", async () => {
+describe("columns", () => {
+	it("uses a value when the caller passes undefined explicitly", async () => {
 		const t = convexTest(schema, modules);
 		const { insert } = verifyConfig(schema, {
-			defaultValues: { posts: { status: "draft" } },
+			columns: { posts: { status: { value: "draft" } } },
 		});
 
 		await t.run(async (ctx) => {
@@ -271,3 +306,61 @@ describe("patch", () => {
 		});
 	});
 });
+
+describe("value shapes", () => {
+	it("writes object, record, array and v.any() values", async () => {
+		const t = convexTest(schema, modules);
+		const { insert } = verifyConfig(schema, {
+			columns: {
+				settings: {
+					meta: { value: { role: "member", level: 1 } },
+					limits: { value: { seats: 5 } },
+					labels: { value: ["new"] },
+					extra: { value: { anything: [1, "two"] } },
+				},
+			},
+		});
+
+		await t.run(async (ctx) => {
+			const id = await insert(ctx, "settings", { title: "Settings" });
+			expect(await ctx.db.get("settings", id)).toMatchObject({
+				meta: { role: "member", level: 1 },
+				limits: { seats: 5 },
+				labels: ["new"],
+				extra: { anything: [1, "two"] },
+			});
+		});
+	});
+});
+
+describe("patch of a missing document", () => {
+	it("fails with Convex's own error, not a uniqueness error", async () => {
+		const t = convexTest(schema, modules);
+		const { patch } = verifyConfig(schema, { uniqueRow: { posts: ["by_author_slug"] } });
+
+		await t.run(async (ctx) => {
+			const id = await ctx.db.insert("posts", { title: "t", slug: "s", authorId: "a" });
+			await ctx.db.delete("posts", id);
+
+			// Only slug is passed, so the check would need the stored authorId.
+			const error = await patch(ctx, "posts", id, { slug: "new" }).catch((e) => e);
+			expect(error).toBeInstanceOf(Error);
+			expect(error?.data?.code).not.toBe("UNIQUE_ROW_VERIFICATION_ERROR");
+		});
+	});
+});
+
+describe("direct uniqueness calls", () => {
+	it("refuse an empty patch id", async () => {
+		const t = convexTest(schema, modules);
+		const { verify } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
+
+		await t.run(async (ctx) => {
+			const error = await verify
+				.uniqueColumn(ctx, "users", "" as GenericId<"users">, { email: "a@x.com" })
+				.catch((e) => e);
+			expect(error?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+		});
+	});
+});
+

@@ -15,124 +15,187 @@ import {
 	topLevelField,
 } from '../utils/helpers';
 import {
+	ColumnsConfigData,
+	ColumnsVerifyFn,
 	DataModelForSchema,
-	DefaultValuesConfigInput,
-	DefaultValuesVerifyFn,
-	ProtectedColumnsConfigData,
-	ProtectedColumnsVerifyFn,
 	UniqueColumnConfigData,
-	UniqueColumnConfigOptions,
 	UniqueVerifyFn,
 	UniqueRowConfigData,
 	UniqueRowConfigOptions,
 } from './types';
 
-type ProtectedColumnsLike = Record<string, readonly PropertyKey[] | undefined>;
+type AnyRule = {
+	value?: unknown;
+	managedByConfigOnly?: boolean;
+	frozen?: boolean;
+};
 
-export const stripProtectedPatchColumns = <T extends Record<string, any>>(
-	protectedColumns: ProtectedColumnsLike,
-	tableName: string,
-	data: T,
-) => {
-	const protectedKeys = protectedColumns[tableName] ?? [];
+type ColumnsLike = Record<string, Record<string, AnyRule | undefined> | undefined>;
 
-	if (protectedKeys.length === 0) {
-		return {
-			filteredData: data,
-			removedColumns: [] as string[],
-		};
-	}
+/** How a write treats the column rules. */
+export type ColumnRulesMode = {
+	operation: 'insert' | 'patch';
+	/**
+	 * `dangerouslyInsert` / `dangerouslyPatch`: write exactly what was passed.
+	 * Lifts `managedByConfigOnly` and `frozen`; a column left out still gets
+	 * its value.
+	 */
+	dangerously: boolean;
+};
 
-	const protectedKeyStrings = protectedKeys.map(String);
-	const protectedKeySet = new Set(protectedKeyStrings);
-	const removedColumns = protectedKeyStrings.filter((key) => key in data);
-	if (removedColumns.length === 0) {
-		return {
-			filteredData: data,
-			removedColumns,
-		};
-	}
+const columnRuleError = (column: string, message: string): never => {
+	throw new ConvexError({
+		message,
+		code: 'COLUMN_RULE_ERROR',
+		column,
+	});
+};
 
-	const filteredData = Object.fromEntries(
-			Object.entries(data).filter(([key]) => !protectedKeySet.has(key)),
-	) as T;
+const frozenError = (column: string, by: 'caller' | 'extension') =>
+	columnRuleError(
+		column,
+		by === 'caller'
+			? `"${column}" is frozen: it can't change after insert. Use dangerouslyPatch() to change it.`
+			: `"${column}" is frozen: it can't change after insert, but an extension set it during a patch. Use dangerouslyPatch() to change it.`,
+	);
 
+const managedError = (column: string, operation: 'insert' | 'patch') =>
+	columnRuleError(
+		column,
+		`"${column}" is managedByConfigOnly: only the config writes it, so the caller can't pass it. Use ${
+			operation === 'insert' ? 'dangerouslyInsert()' : 'dangerouslyPatch()'
+		} to set it.`,
+	);
+
+/**
+ * The read-only ctx a value function gets: `auth`, and a db that can only
+ * read. Built at runtime too, so a value function can't write even from
+ * untyped code.
+ */
+const valueCtx = (ctx: any) => {
+	const { db } = ctx;
 	return {
-		filteredData,
-		removedColumns,
+		auth: ctx.auth,
+		db: {
+			get: db.get.bind(db),
+			query: db.query.bind(db),
+			normalizeId: db.normalizeId.bind(db),
+			system: db.system,
+		},
 	};
 };
 
-export const buildDefaultValuesVerifier = <
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	const C extends DefaultValuesConfigInput<DataModelForSchema<S>>,
->(
-	config: C,
-) => {
-	const verify: DefaultValuesVerifyFn<S, { defaultValues: C }> = (async (...args: any[]) => {
-		const input =
-			args.length === 2
-				? {
-						tableName: args[0],
-						operation: 'insert' as const,
-						data: args[1],
-					}
-				: args[0];
+const resolveValue = async (column: string, value: unknown, ctx: unknown) => {
+	if (typeof value !== 'function') {
+		return value;
+	}
+	if (!ctx) {
+		columnRuleError(
+			column,
+			`"${column}" has a value function, which needs ctx. Call verify.columns({ ctx, tableName, operation, data }) instead of verify.columns(tableName, data).`,
+		);
+	}
+	return await value(valueCtx(ctx));
+};
 
-		if (input.operation === 'patch') {
-			return input.data;
+/**
+ * Applies `columns` rules to the data of one insert or patch.
+ *
+ * Rules throw, they never strip: a blocked column is an error that names the
+ * rule and the escape hatch. Values fill documents, not changes: `insert`
+ * fills plain values the caller left out, while `patch` only writes
+ * `managedByConfigOnly` columns that aren't frozen.
+ */
+export const applyColumnRules = async (
+	config: ColumnsLike,
+	tableName: string,
+	data: Record<string, unknown>,
+	ctx: unknown,
+	mode: ColumnRulesMode,
+): Promise<Record<string, unknown>> => {
+	const rules = config[tableName];
+	if (!rules) {
+		return data;
+	}
+
+	const result: Record<string, unknown> = { ...data };
+
+	for (const [column, rule] of Object.entries(rules)) {
+		if (!rule) {
+			continue;
 		}
 
-		const resolvedConfig = (
-			typeof config === 'function' ? await config() : config
-		) as Record<string, Record<string, unknown> | undefined>;
-		const defaults = resolvedConfig[input.tableName] ?? {};
-		const merged: Record<string, unknown> = { ...defaults };
+		if (mode.operation === 'insert') {
+			// On insert, `undefined` means "not given", as with a default parameter.
+			const given = result[column] !== undefined;
+			if (rule.managedByConfigOnly && given && !mode.dangerously) {
+				managedError(column, 'insert');
+			}
+			const useValue =
+				'value' in rule && (!given || (rule.managedByConfigOnly === true && !mode.dangerously));
+			if (useValue) {
+				result[column] = await resolveValue(column, rule.value, ctx);
+			}
+			continue;
+		}
 
-		// Like a JavaScript default parameter, a default applies when the value is
-		// missing or `undefined`, so `{ status: args.status }` keeps the default
-		// when `args.status` wasn't passed.
-		for (const [key, value] of Object.entries(input.data as Record<string, unknown>)) {
-			if (value !== undefined || !(key in defaults)) {
-				merged[key] = value;
+		// On patch, a key that's present is a change, even as `undefined`
+		// (which removes the field).
+		const given = column in result;
+		if (given && !mode.dangerously) {
+			if (rule.frozen) {
+				frozenError(column, 'caller');
+			}
+			if (rule.managedByConfigOnly) {
+				managedError(column, 'patch');
 			}
 		}
+		if (rule.managedByConfigOnly && !rule.frozen && 'value' in rule && !given) {
+			result[column] = await resolveValue(column, rule.value, ctx);
+		}
+	}
 
-		return merged;
-	}) as DefaultValuesVerifyFn<S, { defaultValues: C }>;
-
-	return {
-		_type: 'defaultValues' as const,
-		config,
-		verify,
-	};
+	return result;
 };
 
-export const buildProtectedColumnsVerifier = <
+/**
+ * Throws when an extension set a frozen column during a normal patch. The
+ * caller can't pass one (that's checked first), so any frozen column still in
+ * the data came from an extension.
+ */
+export const assertNoFrozenColumns = (
+	config: ColumnsLike,
+	tableName: string,
+	data: Record<string, unknown>,
+) => {
+	for (const [column, rule] of Object.entries(config[tableName] ?? {})) {
+		if (rule?.frozen && column in data) {
+			frozenError(column, 'extension');
+		}
+	}
+};
+
+export const buildColumnsVerifier = <
 	S extends SchemaDefinition<GenericSchema, boolean>,
-	const C extends ProtectedColumnsConfigData<DataModelForSchema<S>>,
+	const C extends ColumnsConfigData<DataModelForSchema<S>>,
+	VC = { columns: C },
 >(
 	config: C,
 ) => {
-	const verify: ProtectedColumnsVerifyFn<S> = (async (...args: any[]) => {
+	const verify: ColumnsVerifyFn<S, VC> = (async (...args: any[]) => {
 		const input =
 			args.length === 2
-				? {
-						tableName: args[0],
-						operation: 'patch' as const,
-						data: args[1],
-					}
+				? { tableName: args[0], operation: 'insert' as const, data: args[1], ctx: undefined }
 				: args[0];
 
-		if (input.operation === 'insert') {
-			return input.data;
-		}
-
-		return stripProtectedPatchColumns(config, input.tableName, input.data).filteredData;
-	}) as ProtectedColumnsVerifyFn<S>;
+		return applyColumnRules(config as ColumnsLike, input.tableName, input.data, input.ctx, {
+			operation: input.operation,
+			dangerously: false,
+		});
+	}) as ColumnsVerifyFn<S, VC>;
 
 	return {
-		_type: 'protectedColumns' as const,
+		_type: 'columns' as const,
 		config,
 		verify,
 	};
@@ -147,9 +210,9 @@ type AnyDoc = Record<string, any> & { _id: string };
 export const assertIdInTable = (
 	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
 	tableName: string,
-	id: string,
+	id: unknown,
 ) => {
-	if (ctx.db.normalizeId(tableName, id) === null) {
+	if (typeof id !== 'string' || ctx.db.normalizeId(tableName, id) === null) {
 		throw new ConvexError({
 			message: `Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
 			code: 'ID_TABLE_MISMATCH_ERROR',
@@ -199,25 +262,13 @@ const findConflict = async ({
 };
 
 /**
- * Builds the predicate that decides whether an existing row is the document
- * being written, from the configured identifiers. `_id` matches the patched id;
- * any other identifier matches when the existing row and the payload both have
- * the same value for it.
+ * Decides whether an existing row is the document being written. On insert no
+ * row is; on patch only the patched row is, matched by its `_id`.
  */
 const sameDocumentMatcher =
-	(identifiers: string[], patchId: string | undefined, data: Record<string, unknown>) =>
+	(operation: 'insert' | 'patch', patchId: string | undefined) =>
 	(doc: AnyDoc) =>
-		identifiers.some((identifier) => {
-			if (identifier === '_id') {
-				return patchId !== undefined && doc._id === patchId;
-			}
-
-			return (
-				doc[identifier] !== undefined &&
-				data[identifier] !== undefined &&
-				doc[identifier] === data[identifier]
-			);
-		});
+		operation === 'patch' && patchId !== undefined && doc._id === patchId;
 
 const parseUniqueVerifyArgs = (args: any[]) =>
 	args.length === 3
@@ -256,7 +307,7 @@ export const buildUniqueRowVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch' && patchId) {
+		if (operation === 'patch') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
@@ -276,11 +327,11 @@ export const buildUniqueRowVerifier = <
 		let currentDoc: AnyDoc | null | undefined;
 
 		for (const indexInfo of indexesData) {
-			const { name, fields, identifiers, queryExistingWithNullish } = indexInfo;
+			const { name, fields, queryExistingWithNullish } = indexInfo;
 
 			if (fields.length < 2) {
 				uniqueRowError(
-					`Error in 'verifyRowUniqueness()'. There must be two columns to test against. If you are attempting to enforce a unique column, use the 'uniqueColumn' config option.`,
+					`Index [${name}] on table [${tableName}] has ${fields.length} field. 'uniqueRow' needs an index with two or more fields; use 'uniqueColumn' for a single field.`,
 				);
 			}
 
@@ -301,8 +352,10 @@ export const buildUniqueRowVerifier = <
 						currentDoc = await ctx.db.get(tableName, patchId);
 					}
 
+					// The document is gone: nothing to compare, and the patch itself
+					// fails with Convex's own error.
 					if (!currentDoc) {
-						uniqueRowError(`No document found for id ${patchId}`);
+						continue;
 					}
 
 					row = { ...currentDoc, ...data };
@@ -323,11 +376,7 @@ export const buildUniqueRowVerifier = <
 				tableName,
 				index: name,
 				columns: columnData,
-				// On insert, any row with the same values is a conflict.
-				isSameDocument:
-					operation === 'insert'
-						? () => false
-						: sameDocumentMatcher(identifiers, patchId, data),
+				isSameDocument: sameDocumentMatcher(operation, patchId),
 			});
 
 			if (!existing) {
@@ -375,22 +424,21 @@ export const buildUniqueColumnVerifier = <
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
 		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		if (operation === 'patch' && patchId) {
+		if (operation === 'patch') {
 			assertIdInTable(ctx, tableName, patchId);
 		}
 
-		const indexesData = constructIndexData<
-			S,
-			DataModel,
-			typeof tableName,
-			UniqueColumnConfigOptions
-		>(schema, tableName, config);
+		const indexesData = constructIndexData<S, DataModel, typeof tableName>(
+			schema,
+			tableName,
+			config,
+		);
 
 		if (!indexesData) {
 			return data;
 		}
 
-		for (const { name, fields, identifiers } of indexesData) {
+		for (const { name, fields } of indexesData) {
 			// The column is read from the schema rather than guessed from the index
 			// name, so `by_userEmail` on ["email"] works.
 			if (fields.length !== 1) {
@@ -411,11 +459,7 @@ export const buildUniqueColumnVerifier = <
 				tableName,
 				index: name,
 				columns: [{ column: columnName, value }],
-				// On insert, any row with the same value is a conflict.
-				isSameDocument:
-					operation === 'insert'
-						? () => false
-						: sameDocumentMatcher(identifiers, patchId, data),
+				isSameDocument: sameDocumentMatcher(operation, patchId),
 			});
 
 			if (!existing) {

@@ -31,22 +31,28 @@ export type {
 	OnFailArgs,
 	OnFailCallback,
 	// Config data types
-	DefaultValuesConfigData,
-	DefaultValuesConfigInput,
-	ProtectedColumnsConfigData,
+	ColumnValueCtx,
+	ColumnValue,
+	ColumnRule,
+	ColumnsConfigData,
 	// VerifyConfig types
 	VerifyConfigInput,
 	// Type extraction helpers
-	ExtractDefaultValuesConfig,
-	OptionalKeysForTable,
 	HasKey,
-	ExtractProtectedColumnsConfig,
-	ProtectedKeysForTable,
+	ColumnRulesForTable,
+	ValueKeysForTable,
+	ManagedKeysForTable,
+	FrozenKeysForTable,
+	InsertInput,
+	PatchInput,
+	DangerousInsertInput,
+	DangerousPatchInput,
+	ManagedColumnBlocked,
+	FrozenColumnBlocked,
 	// Direct verify types
 	VerifyInsertInput,
 	VerifyPatchInput,
-	DefaultValuesVerifyFn,
-	ProtectedColumnsVerifyFn,
+	ColumnsVerifyFn,
 	ExtensionStyleVerifyFn,
 	BuiltinConfigKey,
 	VerifyRegistry,
@@ -58,7 +64,6 @@ export type {
 	UniqueRowConfigOptions,
 	UniqueColumnConfigData,
 	UniqueColumnConfigEntry,
-	UniqueColumnConfigOptions,
 	SystemIndexName,
 	UserIndexName,
 	SingleFieldIndexName,
@@ -71,4 +76,4 @@ export type {
 
 export { getTableIndexes, constructColumnData, constructIndexData } from './utils';
 export { normalizeIndexConfigEntry } from './utils';
-export type { NormalizedIndexConfig, IndexConfigBaseOptions, IndexConfigEntry } from './utils';
+export type { NormalizedIndexConfig, IndexConfigEntry } from './utils';

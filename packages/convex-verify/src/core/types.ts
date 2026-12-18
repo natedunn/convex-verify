@@ -1,6 +1,8 @@
 import {
+	Auth,
 	DataModelFromSchemaDefinition,
 	DocumentByName,
+	GenericDatabaseReader,
 	GenericDocument,
 	GenericMutationCtx,
 	GenericSchema,
@@ -11,6 +13,8 @@ import {
 	WithoutSystemFields,
 } from 'convex/server';
 import { GenericId } from 'convex/values';
+
+import type { ExtensionInput, ExtensionInputForSchema, ExtensionRecord } from './plugin';
 
 // =============================================================================
 // Utility Types
@@ -70,13 +74,6 @@ export type OnFailArgs<D extends GenericDocument> = {
 	uniqueRow?: {
 		existingData: D | null;
 	};
-	editableColumn?: {
-		removedColumns: string[];
-		filteredData: Partial<WithoutSystemFields<D>>;
-	};
-	requiredColumn?: {
-		missingColumn: keyof D;
-	};
 };
 
 export type OnFailCallback<D extends GenericDocument> = (args: OnFailArgs<D>) => void;
@@ -85,27 +82,69 @@ export type OnFailCallback<D extends GenericDocument> = (args: OnFailArgs<D>) =>
 // Config Data Types
 // =============================================================================
 
-export type DefaultValuesConfigData<DM extends DMGeneric> = {
-	[K in keyof DM]?: {
-		[column in keyof WithoutSystemFields<DM[K]['document']>]?: DM[K]['document'][column];
-	};
+/**
+ * What a column `value` function gets: who is signed in, and a database it can
+ * only read. A value function can't write anything: what it returns is the
+ * value for its own column, written as part of the insert or patch.
+ */
+// Without a data model (`ColumnValueCtx`), it fits any app's columns: use it for
+// value functions that only need `auth`. Pass your DataModel to type `db` reads.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type ColumnValueCtx<DM extends DMGeneric = any> = {
+	auth: Auth;
+	db: GenericDatabaseReader<DM>;
 };
 
-export type DefaultValuesConfigInput<DM extends DMGeneric> =
-	| DefaultValuesConfigData<DM>
-	| (() => DefaultValuesConfigData<DM> | Promise<DefaultValuesConfigData<DM>>);
+/** A column's value: static, or a function of the read-only ctx. */
+export type ColumnValue<DM extends DMGeneric, V> =
+	| V
+	| ((ctx: ColumnValueCtx<DM>) => V | Promise<V>);
 
-export type ProtectedColumnsConfigData<DM extends DMGeneric> = {
-	[K in keyof DM]?: (keyof WithoutSystemFields<DM[K]['document']>)[];
+/**
+ * A static `value` as written in the config. `verifyConfig` reads the config
+ * with `const`, which makes array literals readonly, so arrays are accepted
+ * readonly at any depth. Without this, an array value would fail the
+ * constraint and TypeScript would silently drop every rule from the types.
+ */
+type StaticValueInput<V> = 0 extends 1 & V
+	? unknown // a `v.any()` column: `any` here would widen the literal and fail the const check
+	: V extends readonly (infer E)[]
+		? readonly StaticValueInput<E>[]
+		: V extends object
+			? { [K in keyof V]: StaticValueInput<V[K]> }
+			: V;
+
+/**
+ * The rule for one column.
+ *
+ * - `value`: the column's value. On insert it's used when the caller leaves the
+ *   column out.
+ * - `managedByConfigOnly: true`: the caller can never pass the column; `value`
+ *   is written on insert and again on every patch. Needs a `value`.
+ * - `frozen: true`: nobody can change the column after insert. It always wins,
+ *   so `managedByConfigOnly` + `frozen` is written once, at insert.
+ *
+ * `dangerouslyInsert()` and `dangerouslyPatch()` lift `managedByConfigOnly` and
+ * `frozen`: they write exactly what you pass.
+ */
+export type ColumnRule<DM extends DMGeneric, V> = {
+	value?: StaticValueInput<V> | ((ctx: ColumnValueCtx<DM>) => V | Promise<V>);
+	managedByConfigOnly?: true;
+	frozen?: true;
+};
+
+export type ColumnsConfigData<DM extends DMGeneric> = {
+	[K in keyof DM]?: {
+		[column in keyof WithoutSystemFields<DM[K]['document']>]?: ColumnRule<
+			DM,
+			DM[K]['document'][column]
+		>;
+	};
 };
 
 // =============================================================================
 // Index-Based Config Types
 // =============================================================================
-
-export type IndexConfigBaseOptions = {
-	identifiers?: string[];
-};
 
 /**
  * Index names Convex creates on every table. They can't back a uniqueness rule:
@@ -141,50 +180,37 @@ export type MultiFieldIndexName<DM extends DMGeneric, K extends keyof DM> = Excl
 	SingleFieldIndexName<DM, K>
 >;
 
+/**
+ * A uniqueness entry: an index name, or `{ index, ...options }` when the rule
+ * takes options. A row only counts as "the same document" when it is the one
+ * being patched (its `_id` is the patch id), so there is nothing to configure
+ * for that.
+ */
 export type IndexConfigEntry<
 	DM extends DMGeneric,
 	K extends keyof DM,
-	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
+	Options extends object = {},
 	IndexName extends PropertyKey = UserIndexName<DM, K>,
-> =
-	| IndexName
-	| ({
-			index: IndexName;
-			identifiers?: (keyof NamedTableInfo<DM, K>['document'])[];
-	  } & Omit<Options, 'identifiers'>);
+> = IndexName | ({ index: IndexName } & Options);
 
-export type NormalizedIndexConfig<Options extends IndexConfigBaseOptions = IndexConfigBaseOptions> =
-	{
-		index: string;
-		identifiers: string[];
-	} & Omit<Options, 'identifiers'>;
+export type NormalizedIndexConfig<Options extends object = {}> = { index: string } & Options;
 
-export function normalizeIndexConfigEntry<
-	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
->(
-	entry: string | ({ index: string; identifiers?: string[] } & Omit<Options, 'identifiers'>),
-	defaultIdentifiers: string[] = ['_id']
+export function normalizeIndexConfigEntry<Options extends object = {}>(
+	entry: string | ({ index: string } & Options),
 ): NormalizedIndexConfig<Options> {
 	if (typeof entry === 'string') {
-		return {
-			index: entry,
-			identifiers: defaultIdentifiers,
-		} as NormalizedIndexConfig<Options>;
+		return { index: entry } as NormalizedIndexConfig<Options>;
 	}
 
-	const { index, identifiers, ...rest } = entry;
-	return {
-		index: String(index),
-		identifiers: identifiers?.map(String) ?? defaultIdentifiers,
-		...rest,
-	} as NormalizedIndexConfig<Options>;
+	const { index, ...rest } = entry;
+	return { ...rest, index: String(index) } as NormalizedIndexConfig<Options>;
 }
 
 // =============================================================================
 // UniqueRow Config Types
 // =============================================================================
 
-export type UniqueRowConfigOptions = IndexConfigBaseOptions & {
+export type UniqueRowConfigOptions = {
 	/**
 	 * By default a row is only checked when every field of the index has a
 	 * value, so rows with a missing (`undefined`) or `null` field never
@@ -210,14 +236,13 @@ export type UniqueRowConfigData<DM extends DMGeneric> = {
 // UniqueColumn Config Types
 // =============================================================================
 
-export type UniqueColumnConfigOptions = IndexConfigBaseOptions;
-
-/** `uniqueColumn` takes one-field indexes; use `uniqueRow` for a combination of fields. */
-export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
+/**
+ * `uniqueColumn` takes the names of one-field indexes; use `uniqueRow` for a
+ * combination of fields. It has no options, so an entry is just the name.
+ */
+export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = SingleFieldIndexName<
 	DM,
-	K,
-	UniqueColumnConfigOptions,
-	SingleFieldIndexName<DM, K>
+	K
 >;
 
 export type UniqueColumnConfigData<DM extends DMGeneric> = {
@@ -229,86 +254,72 @@ export type UniqueColumnConfigData<DM extends DMGeneric> = {
 // =============================================================================
 
 export type VerifyConfigInput<S extends SchemaDefinition<GenericSchema, boolean>> = {
-	defaultValues?: DefaultValuesConfigInput<DataModelForSchema<S>>;
-	protectedColumns?: ProtectedColumnsConfigData<DataModelForSchema<S>>;
+	columns?: ColumnsConfigData<DataModelForSchema<S>>;
 	uniqueRow?: UniqueRowConfigData<DataModelForSchema<S>>;
 	uniqueColumn?: UniqueColumnConfigData<DataModelForSchema<S>>;
 };
 
-export type DefaultValuesParameter<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	DV,
-> =
-	ValidateDefaultValuesInput<S, DV>;
+/**
+ * An entry of `extensions`: made with `createExtension(schema, fn)`, or with
+ * `createExtension(fn)` for one that works on any table. Checked here rather than in
+ * `VerifyConfigInput`, so an extension's schema can't steer schema inference.
+ */
+type ExtensionFor<S extends SchemaDefinition<GenericSchema, boolean>> =
+	| ExtensionRecord<string, unknown, ExtensionInputForSchema<S>>
+	| ExtensionRecord<string, unknown, ExtensionInput>;
 
-export type VerifyConfigSections<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	DV = never,
-	PC = never,
-	UR = never,
-	UC = never,
-	E = never,
-> = {
-	defaultValues?: DefaultValuesParameter<S, DV>;
-	protectedColumns?: Exact<PC, ProtectedColumnsConfigData<DataModelForSchema<S>>>;
-	uniqueRow?: Exact<UR, UniqueRowConfigData<DataModelForSchema<S>>>;
-	uniqueColumn?: Exact<UC, UniqueColumnConfigData<DataModelForSchema<S>>>;
-	extensions?: E;
+type AllowedVerifyConfigKeys = 'columns' | 'uniqueRow' | 'uniqueColumn' | 'extensions';
+
+/**
+ * Rejects `managedByConfigOnly` without a `value`: the caller can't pass the
+ * column, so nothing would ever write it.
+ */
+type CheckColumnRules<C> = {
+	[TN in keyof C]: {
+		[Col in keyof C[TN]]: C[TN][Col] extends { managedByConfigOnly: true }
+			? C[TN][Col] extends { value: unknown }
+				? unknown
+				: { value: "managedByConfigOnly needs a value: the caller can't pass one" }
+			: unknown;
+	};
 };
 
-export type VerifyConfigShapeFromGenerics<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	DV,
-	PC,
-	UR,
-	UC,
-	E,
-> = Prettify<
-	([DV] extends [never] ? {} : { defaultValues: DefaultValuesParameter<S, DV> }) &
-		([PC] extends [never]
-			? {}
-			: { protectedColumns: Exact<PC, ProtectedColumnsConfigData<DataModelForSchema<S>>> }) &
-		([UR] extends [never]
-			? {}
-			: { uniqueRow: Exact<UR, UniqueRowConfigData<DataModelForSchema<S>>> }) &
-		([UC] extends [never]
-			? {}
-			: { uniqueColumn: Exact<UC, UniqueColumnConfigData<DataModelForSchema<S>>> }) &
-		([E] extends [never] ? {} : { extensions: E })
->;
+type ColumnRuleKey = 'value' | 'managedByConfigOnly' | 'frozen';
 
-type AllowedVerifyConfigKeys =
-	| 'defaultValues'
-	| 'protectedColumns'
-	| 'uniqueRow'
-	| 'uniqueColumn'
-	| 'extensions';
+/**
+ * Rejects unknown tables, columns and rule keys. It stops at the rule: each
+ * `value` is checked against its column's type by `VerifyConfigInput`, so object,
+ * record and `v.any()` values aren't walked key by key.
+ */
+type ExactColumns<DM extends DMGeneric, C> = {
+	[TN in keyof C]: TN extends keyof DM
+		? {
+				[Col in keyof C[TN]]: Col extends keyof WithoutSystemFields<DM[TN]['document']>
+					? { [R in keyof C[TN][Col]]: R extends ColumnRuleKey ? C[TN][Col][R] : never }
+					: never;
+			}
+		: never;
+};
 
-export type ValidateDefaultValuesInput<
+export type ValidateColumnsInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
-	V,
-> = V extends () => Promise<infer R>
-	? () => Promise<Exact<R, DefaultValuesConfigData<DataModelForSchema<S>>>>
-	: V extends () => infer R
-		? () => Exact<R, DefaultValuesConfigData<DataModelForSchema<S>>>
-		: Exact<V, DefaultValuesConfigData<DataModelForSchema<S>>>;
+	C,
+> = ExactColumns<DataModelForSchema<S>, C> & CheckColumnRules<C>;
 
 export type ValidateVerifyConfig<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 > = VC extends object
 	? {
-			[K in keyof VC]: K extends 'defaultValues'
-				? ValidateDefaultValuesInput<S, VC[K]>
-				: K extends 'protectedColumns'
-					? Exact<VC[K], ProtectedColumnsConfigData<DataModelForSchema<S>>>
-					: K extends 'uniqueRow'
-						? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>>
-						: K extends 'uniqueColumn'
-							? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>>
-							: K extends 'extensions'
-								? VC[K]
-								: never;
+			[K in keyof VC]: K extends 'columns'
+				? ValidateColumnsInput<S, VC[K]>
+				: K extends 'uniqueRow'
+					? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>>
+					: K extends 'uniqueColumn'
+						? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>>
+						: K extends 'extensions'
+							? readonly ExtensionFor<S>[]
+							: never;
 	  } & {
 			[K in Exclude<keyof VC, AllowedVerifyConfigKeys>]: never;
 	  }
@@ -320,29 +331,102 @@ export type ValidateVerifyConfig<
 
 export type HasKey<T, K extends PropertyKey> = K extends keyof T ? true : false;
 
-export type ExtractDefaultValuesConfig<VC> = VC extends {
-	defaultValues: infer C;
-}
-	? C extends () => infer R
-		? Awaited<R>
-		: C
-	: Record<string, never>;
+/** The `columns` rules configured for table `TN`. */
+export type ColumnRulesForTable<VC, TN> = VC extends { columns: infer C }
+	? TN extends keyof C
+		? C[TN]
+		: {}
+	: {};
 
-export type OptionalKeysForTable<VC, TN> = TN extends keyof ExtractDefaultValuesConfig<VC>
-	? keyof ExtractDefaultValuesConfig<VC>[TN]
+type KeysWhere<R, Match> = {
+	[K in keyof R]-?: R[K] extends Match ? K : never;
+}[keyof R];
+
+/** Columns of `TN` with a `value`: optional on insert. */
+export type ValueKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { value: unknown }>;
+
+/** Columns of `TN` only the config writes: never in insert or patch input. */
+export type ManagedKeysForTable<VC, TN> = KeysWhere<
+	ColumnRulesForTable<VC, TN>,
+	{ managedByConfigOnly: true }
+>;
+
+/** Columns of `TN` that can't change after insert: never in patch input. */
+export type FrozenKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { frozen: true }>;
+
+/** `MakeOptional` for each member of a union. */
+type DistributiveMakeOptional<T, K extends PropertyKey> = T extends unknown
+	? MakeOptional<T, K & keyof T>
 	: never;
 
-export type ExtractProtectedColumnsConfig<VC> = VC extends {
-	protectedColumns: infer C;
-}
-	? C
-	: Record<string, never>;
+type DocFor<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> = WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>;
 
-export type ProtectedKeysForTable<VC, TN> = TN extends keyof ExtractProtectedColumnsConfig<VC>
-	? ExtractProtectedColumnsConfig<VC>[TN] extends readonly (infer K)[]
-		? K
-		: never
-	: never;
+/**
+ * The type of a column a rule blocks. No value fits it, so passing the column is
+ * a type error that quotes the rule, even when it arrives in a forwarded object
+ * or a spread (`patch(ctx, "posts", id, args)`), where TypeScript wouldn't flag
+ * an unknown key.
+ */
+export type ManagedColumnBlocked = {
+	readonly 'managedByConfigOnly: only the config writes this column. Use dangerouslyInsert() or dangerouslyPatch() to set it.': never;
+};
+export type FrozenColumnBlocked = {
+	readonly "frozen: this column can't change after insert. Use dangerouslyPatch() to change it.": never;
+};
+
+/** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
+export type InsertInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? Prettify<
+					MakeOptional<
+						Omit<Doc, ManagedKeysForTable<VC, TN> & keyof Doc>,
+						ValueKeysForTable<VC, TN> & keyof Doc
+					> & { [K in ManagedKeysForTable<VC, TN> & keyof Doc]?: ManagedColumnBlocked }
+				>
+			: never
+		: never;
+
+/** What `patch` accepts: managed and frozen columns are blocked. */
+export type PatchInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? Prettify<
+					Partial<
+						Omit<Doc, (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) & keyof Doc>
+					> & {
+						[K in (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) &
+							keyof Doc]?: K extends ManagedKeysForTable<VC, TN>
+							? ManagedColumnBlocked
+							: FrozenColumnBlocked;
+					}
+				>
+			: never
+		: never;
+
+/** What `dangerouslyInsert` accepts: any column; columns with a value are optional. */
+export type DangerousInsertInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> = DistributiveMakeOptional<DocFor<S, TN>, ValueKeysForTable<VC, TN>>;
+
+/** What `dangerouslyPatch` accepts: any column. */
+export type DangerousPatchInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> = Partial<DocFor<S, TN>>;
 
 // =============================================================================
 // Direct Verify Input Types
@@ -393,61 +477,37 @@ export type ExtensionStyleVerifyFn<S extends SchemaDefinition<GenericSchema, boo
 	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
 };
 
-export type DefaultValuesVerifyFn<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-> = {
+/**
+ * `verify.columns`: applies the column rules to `data` without writing it.
+ * The short form `(tableName, data)` is an insert without ctx, so it only
+ * works when the values it needs are static.
+ */
+export type ColumnsVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
 	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
-		data: HasKey<VC, 'defaultValues'> extends true
-			? MakeOptional<
-					WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
-					OptionalKeysForTable<VC, TN> &
-						keyof WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-				>
-			: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+		data: InsertInput<S, VC, TN>,
 	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
 	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyInsertInput<
-			S,
-			TN,
-			HasKey<VC, 'defaultValues'> extends true
-				? MakeOptional<
-						WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
-						OptionalKeysForTable<VC, TN> &
-							keyof WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-				  >
-				: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-		>,
+		input: ColumnsVerifyInput<S, TN, 'insert', InsertInput<S, VC, TN>>,
 	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
 	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyPatchInput<
-			S,
-			TN,
-			Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>
-		>,
+		input: ColumnsVerifyInput<S, TN, 'patch', PatchInput<S, VC, TN>>,
 	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
 };
 
-export type ProtectedColumnsVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>> = {
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		tableName: TN,
-		data: Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>,
-	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyInsertInput<
-			S,
-			TN,
-			WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-		>,
-	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyPatchInput<
-			S,
-			TN,
-			Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>
-		>,
-	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
+/** The object form of `verify.columns`. Column rules don't need `schema` or the patched id. */
+export type ColumnsVerifyInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+	Operation extends 'insert' | 'patch',
+	TData,
+> = {
+	ctx: MutationCtxForSchema<S>;
+	tableName: TN;
+	operation: Operation;
+	data: TData;
+	schema?: S;
+	patchId?: GenericId<TN>;
 };
 
 export type UniqueVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>> = {
@@ -478,21 +538,13 @@ export type UniqueVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>> =
 	): Promise<D>;
 };
 
-export type BuiltinConfigKey =
-	| 'defaultValues'
-	| 'protectedColumns'
-	| 'uniqueRow'
-	| 'uniqueColumn';
+export type BuiltinConfigKey = 'columns' | 'uniqueRow' | 'uniqueColumn';
 
 export type VerifyFnForKey<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	K extends BuiltinConfigKey,
-> = K extends 'defaultValues'
-	? DefaultValuesVerifyFn<S, VC>
-	: K extends 'protectedColumns'
-		? ProtectedColumnsVerifyFn<S>
-		: UniqueVerifyFn<S>;
+> = K extends 'columns' ? ColumnsVerifyFn<S, VC> : UniqueVerifyFn<S>;
 
 export type VerifyRegistry<
 	S extends SchemaDefinition<GenericSchema, boolean>,

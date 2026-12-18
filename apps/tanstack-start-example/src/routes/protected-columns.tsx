@@ -12,7 +12,7 @@ type ProtectedDoc = {
 };
 
 type SafePatchResult = {
-  filtered: {
+  sent: {
     title?: string;
     body?: string;
   };
@@ -68,10 +68,11 @@ function ProtectedColumnsPage() {
   return (
     <>
       <section className="card">
-        <h2>protectedColumns</h2>
+        <h2>columns: frozen</h2>
         <p className="muted">
-          <code>ownerId</code> is protected. Safe patching strips it. Dangerous patching still lets
-          you override it when you intentionally want the escape hatch.
+          <code>ownerId</code> is <code>{"{ frozen: true }"}</code>. A normal patch that tries to
+          change it is refused with an error that points to <code>dangerouslyPatch()</code>, which
+          changes it on purpose.
         </p>
       </section>
 
@@ -275,16 +276,16 @@ function ProtectedDocEditor({
           {feedback.kind === "safe" ? (
             <>
               <p className="muted">
-                The patch sent to Convex after protected columns were stripped:
+                The patch sent to Convex:
               </p>
               <pre className="preview-block">
-                {JSON.stringify(feedback.result.filtered, null, 2)}
+                {JSON.stringify(feedback.result.sent, null, 2)}
               </pre>
             </>
           ) : (
             <p className="muted">
-              Dangerous patch bypassed protected-column filtering. The current row above is live
-              query data from Convex.
+              Dangerous patch lifted the frozen rule. The current row above is live query data
+              from Convex.
             </p>
           )}
         </div>

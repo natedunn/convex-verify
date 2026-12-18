@@ -57,11 +57,12 @@ function DefaultValuesPage() {
   return (
     <>
       <section className="card">
-        <h2>defaultValues</h2>
+        <h2>columns: value</h2>
         <p className="muted">
           This table only accepts <code>label</code> from the form. The mutation omits{" "}
-          <code>status</code> and <code>createdAt</code>, so the page proves the defaults are being
-          filled inside <code>verifyConfig</code>.
+          <code>status</code> and <code>createdAt</code>, so the page proves their values are being
+          filled inside <code>verifyConfig</code>. <code>createdAt</code> is{" "}
+          <code>managedByConfigOnly</code>: a caller couldn't pass it even if it tried.
         </p>
       </section>
 

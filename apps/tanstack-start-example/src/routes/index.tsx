@@ -3,8 +3,8 @@ import { Link, createFileRoute } from "@tanstack/react-router";
 const featureCards = [
   {
     to: "/default-values",
-    title: "defaultValues",
-    body: "Insert documents without status or timestamps and confirm the defaults land in Convex.",
+    title: "columns: value",
+    body: "Insert documents without status or timestamps and confirm their values land in Convex.",
   },
   {
     to: "/unique-column",
@@ -18,8 +18,8 @@ const featureCards = [
   },
   {
     to: "/protected-columns",
-    title: "protectedColumns",
-    body: "Show safe patch filtering versus dangerous patch overrides on the same table.",
+    title: "columns: frozen",
+    body: "Show a normal patch refusing a frozen column, and dangerouslyPatch changing it on purpose.",
   },
 ] as const;
 
