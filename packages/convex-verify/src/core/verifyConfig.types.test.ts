@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { GenericDatabaseReader } from 'convex/server';
 import { GenericId } from 'convex/values';
 
 import schema from '../__tests__/schema';
@@ -502,6 +503,34 @@ function assertReplaceTypes(
 }
 
 void assertReplaceTypes;
+
+async function assertFindViolationsTypes(
+	queryCtx: { db: GenericDatabaseReader<DataModelForSchema<typeof schema>> },
+	ctx: MutationCtxForSchema<typeof schema>,
+) {
+	// There even with an empty config: it audits an index before a rule is on.
+	const { verify, wrapDb } = verifyConfig(schema, {});
+	const page = await verify.findViolations(queryCtx, 'users', 'by_username', { cursor: null, numItems: 100 });
+	const id: GenericId<'users'> = page.violations[0]!.id;
+	const existingId: GenericId<'users'> = page.violations[0]!.existingId;
+	const next: string = page.continueCursor;
+	void [id, existingId, next];
+
+	// A mutation ctx and a verified ctx both work.
+	void verify.findViolations(ctx, 'posts', 'by_author_slug', { cursor: null, numItems: 10 });
+	void verify.findViolations(wrapDb(ctx), 'users', 'by_email', { cursor: null, numItems: 10, queryExistingWithNullish: true });
+
+	// @ts-expect-error the users table has no index by_slug
+	void verify.findViolations(queryCtx, 'users', 'by_slug', { cursor: null, numItems: 10 });
+	// @ts-expect-error by_creation_time is a system index, not a uniqueness index
+	void verify.findViolations(queryCtx, 'users', 'by_creation_time', { cursor: null, numItems: 10 });
+	// @ts-expect-error the table doesn't exist
+	void verify.findViolations(queryCtx, 'nope', 'by_email', { cursor: null, numItems: 10 });
+	// @ts-expect-error numItems is required
+	void verify.findViolations(queryCtx, 'users', 'by_email', { cursor: null });
+}
+
+void assertFindViolationsTypes;
 
 describe('verifyConfig compile-time assertions', () => {
 	it('keeps the type assertions file in the runtime suite', () => {

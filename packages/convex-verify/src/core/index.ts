@@ -20,6 +20,13 @@ export type {
 	SchemaExtension,
 } from './plugin';
 
+export type {
+	FindViolationsFn,
+	FindViolationsOptions,
+	FindViolationsResult,
+	UniqueViolation,
+} from './findViolations';
+
 // All types
 export type {
 	// Utility types
