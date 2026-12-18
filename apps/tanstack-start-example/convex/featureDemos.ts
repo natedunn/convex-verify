@@ -109,6 +109,9 @@ export const safePatchProtectedDoc = mutation({
 		};
 
 		// Throws COLUMN_RULE_ERROR when `sent` changes ownerId: it's frozen.
+		// The cast only stands in for untyped input, to show the runtime check. Without
+		// it, TypeScript refuses the call (ownerId is typed FrozenColumnBlocked). Don't
+		// cast around that error in app code.
 		await patch(ctx, "protectedDocs", args.id, sent as { title: string; body?: string });
 		return {
 			sent,

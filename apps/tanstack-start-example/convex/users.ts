@@ -33,6 +33,8 @@ export const updateUser = mutation({
 		if (!user) {
 			throw new ConvexError("User not found");
 		}
-		return await patch(ctx, "users", args.id, args);
+		// Pass the fields, not the whole args: `id` isn't a column.
+		const { id, ...fields } = args;
+		return await patch(ctx, "users", id, fields);
 	},
 });

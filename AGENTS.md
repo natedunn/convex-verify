@@ -63,7 +63,9 @@ The test files in `src/core/` and `src/plugins/` test the built-ins through `ver
 - `patch()`: column rules → `extensions` → frozen check (an extension can't set a frozen column) → `uniqueRow` → `uniqueColumn` → `ctx.db.patch(tableName, id, value)`
 - `dangerouslyInsert()` / `dangerouslyPatch()`: the same, with `managedByConfigOnly` and `frozen` lifted
 
-Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. Value functions get a read-only ctx (`auth`, `db.get`/`query`).
+Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
+
+Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch only the patched row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through.
 
 Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation, patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
 
@@ -73,12 +75,16 @@ Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, i
 
 The library uses conditional types to modify input types based on configuration:
 - `MakeOptional<T, K>` - Makes keys K optional in T
-- `InsertInput` / `PatchInput` / `DangerousInsertInput` / `DangerousPatchInput` - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`
+- `InsertInput` / `PatchInput` / `DangerousInsertInput` / `DangerousPatchInput` - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`. They distribute over union tables.
+- Blocked columns stay in the input type as `ManagedColumnBlocked` / `FrozenColumnBlocked` (object types no value fits), not removed, so forwarded objects and spreads are type errors too
+- `ValidateVerifyConfig` checks the config exactly (unknown tables, columns and rule keys are errors) and types `extensions`
+
+Every `@ts-expect-error` in `verifyConfig.types.test.ts` must fail for its stated reason: when you add one, remove it once and read the error.
 
 ### Testing
 
 Tests use `convex-test` with Vitest in edge-runtime environment. Test schema and modules are in `src/__tests__/`:
-- `schema.ts` - Test schema with users, posts (including `orgId` and `updatedAt` for column rules), comments, teams tables
+- `schema.ts` - Test schema with users, posts (including `orgId` and `updatedAt` for column rules), comments, teams, settings (object, record, array and `v.any()` columns) and events (a union table)
 - `modules.ts` - Module exports for convex-test
 
 Pattern for tests:

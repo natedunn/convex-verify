@@ -178,7 +178,7 @@ What each write does:
 
 ### Value functions
 
-A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`). It can't write anything: what it returns is the value for its own column.
+A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`, `normalizeId`, `system`). It can't write anything: what it returns is the value for its own column.
 
 ```ts
 import type { ColumnValueCtx } from "convex-verify";
@@ -190,7 +190,7 @@ async function signedInUserId(ctx: ColumnValueCtx) {
 }
 ```
 
-A plain `value` function only runs when the caller left the column out, so its reads only happen when needed.
+A plain `value` function only runs when the caller left the column out, so its reads only happen when needed. A `managedByConfigOnly` column's function runs on every insert, and on every patch unless the column is frozen.
 
 ### Types
 
@@ -426,7 +426,8 @@ type ExtensionInput = {
 	operation: "insert" | "patch";
 	patchId?: GenericId; // Document ID (patch only)
 	schema: SchemaDefinition; // Schema reference
-	data: unknown;
+	onFail?: OnFailCallback; // The caller's onFail, if it passed one
+	data: unknown; // The data so far: column rules and earlier extensions have run
 };
 ```
 
@@ -454,7 +455,7 @@ const requiredFields = createExtension(schema, (input) => {
 ### Example: Async Authorization Check
 
 ```ts
-const ownership = createExtension<typeof schema>(async (input) => {
+const ownership = createExtension(schema, async (input) => {
 	if (input.tableName !== "posts" || input.operation !== "patch") {
 		return input.data;
 	}
@@ -462,7 +463,7 @@ const ownership = createExtension<typeof schema>(async (input) => {
 	const doc = await input.ctx.db.get(input.tableName, input.patchId);
 	const identity = await input.ctx.auth.getUserIdentity();
 
-	if (doc?.ownerId !== identity?.subject) {
+	if (doc?.authorId !== identity?.subject) {
 		throw new ConvexError({
 			code: "UNAUTHORIZED",
 			message: "You don't have permission to edit this document",
@@ -506,7 +507,7 @@ await insert(ctx, "posts", data, {
 
 ### Error Types
 
-Built-in validation extensions throw `ConvexError` with these codes:
+The built-in rules throw `ConvexError` with these codes:
 
 - `COLUMN_RULE_ERROR` - A column rule refused the write (`data.column` names the column)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
