@@ -59,6 +59,10 @@ export type {
 	UniqueColumnConfigData,
 	UniqueColumnConfigEntry,
 	UniqueColumnConfigOptions,
+	SystemIndexName,
+	UserIndexName,
+	SingleFieldIndexName,
+	MultiFieldIndexName,
 } from './core';
 
 // =============================================================================

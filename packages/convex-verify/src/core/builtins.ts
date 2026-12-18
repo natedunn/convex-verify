@@ -8,7 +8,12 @@ import {
 } from 'convex/server';
 import { ConvexError } from 'convex/values';
 
-import { constructColumnData, constructIndexData } from '../utils/helpers';
+import {
+	constructColumnData,
+	constructIndexData,
+	readFieldPath,
+	topLevelField,
+} from '../utils/helpers';
 import {
 	DataModelForSchema,
 	DefaultValuesConfigInput,
@@ -20,7 +25,6 @@ import {
 	UniqueVerifyFn,
 	UniqueRowConfigData,
 	UniqueRowConfigOptions,
-	normalizeIndexConfigEntry,
 } from './types';
 
 type ProtectedColumnsLike = Record<string, readonly PropertyKey[] | undefined>;
@@ -82,10 +86,19 @@ export const buildDefaultValuesVerifier = <
 		const resolvedConfig = (
 			typeof config === 'function' ? await config() : config
 		) as Record<string, Record<string, unknown> | undefined>;
-		return {
-			...(resolvedConfig[input.tableName] ?? {}),
-			...input.data,
-		};
+		const defaults = resolvedConfig[input.tableName] ?? {};
+		const merged: Record<string, unknown> = { ...defaults };
+
+		// Like a JavaScript default parameter, a default applies when the value is
+		// missing or `undefined`, so `{ status: args.status }` keeps the default
+		// when `args.status` wasn't passed.
+		for (const [key, value] of Object.entries(input.data as Record<string, unknown>)) {
+			if (value !== undefined || !(key in defaults)) {
+				merged[key] = value;
+			}
+		}
+
+		return merged;
 	}) as DefaultValuesVerifyFn<S, { defaultValues: C }>;
 
 	return {
@@ -125,6 +138,105 @@ export const buildProtectedColumnsVerifier = <
 	};
 };
 
+type AnyDoc = Record<string, any> & { _id: string };
+
+/**
+ * Throws when `id` is not an id of `tableName`. Runs before any patch work, so
+ * extensions and uniqueness checks never run against the wrong table.
+ */
+export const assertIdInTable = (
+	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
+	tableName: string,
+	id: string,
+) => {
+	if (ctx.db.normalizeId(tableName, id) === null) {
+		throw new ConvexError({
+			message: `Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
+			code: 'ID_TABLE_MISMATCH_ERROR',
+		});
+	}
+};
+
+type FindConflictArgs = {
+	ctx: any;
+	tableName: string;
+	index: string;
+	columns: { column: string; value: unknown }[];
+	/** Returns true when `doc` is the document being written, so it can't conflict. */
+	isSameDocument: (doc: AnyDoc) => boolean;
+};
+
+/**
+ * Looks up rows that hold the same index values and returns the first one that
+ * isn't the document being written.
+ *
+ * It reads at most two rows: one may be the document itself, the other is then
+ * a conflict. That keeps the read set small, which matters for OCC conflicts,
+ * and never throws on data that already has duplicates the way `.unique()` does.
+ */
+const findConflict = async ({
+	ctx,
+	tableName,
+	index,
+	columns,
+	isSameDocument,
+}: FindConflictArgs): Promise<AnyDoc | null> => {
+	const candidates: AnyDoc[] = await ctx.db
+		.query(tableName)
+		.withIndex(index, (q: any) =>
+			columns.reduce((query: any, { column, value }) => query.eq(column, value), q),
+		)
+		.take(2);
+
+	if (candidates.length > 1) {
+		console.warn(
+			`[convex-verify] Index [${index}] on table [${tableName}] already holds more than one row with the same values, which breaks its uniqueness rule. Check these IDs:`,
+			candidates.map((row) => row._id),
+		);
+	}
+
+	return candidates.find((doc) => !isSameDocument(doc)) ?? null;
+};
+
+/**
+ * Builds the predicate that decides whether an existing row is the document
+ * being written, from the configured identifiers. `_id` matches the patched id;
+ * any other identifier matches when the existing row and the payload both have
+ * the same value for it.
+ */
+const sameDocumentMatcher =
+	(identifiers: string[], patchId: string | undefined, data: Record<string, unknown>) =>
+	(doc: AnyDoc) =>
+		identifiers.some((identifier) => {
+			if (identifier === '_id') {
+				return patchId !== undefined && doc._id === patchId;
+			}
+
+			return (
+				doc[identifier] !== undefined &&
+				data[identifier] !== undefined &&
+				doc[identifier] === data[identifier]
+			);
+		});
+
+const parseUniqueVerifyArgs = (args: any[]) =>
+	args.length === 3
+		? {
+				ctx: args[0],
+				tableName: args[1],
+				operation: 'insert' as const,
+				data: args[2],
+			}
+		: args.length === 4
+			? {
+					ctx: args[0],
+					tableName: args[1],
+					operation: 'patch' as const,
+					patchId: args[2],
+					data: args[3],
+				}
+			: args[0];
+
 export const buildUniqueRowVerifier = <
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	const C extends UniqueRowConfigData<DataModelForSchema<S>>,
@@ -142,25 +254,12 @@ export const buildUniqueRowVerifier = <
 	};
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const input =
-			args.length === 3
-				? {
-						ctx: args[0],
-						tableName: args[1],
-						operation: 'insert' as const,
-						data: args[2],
-					}
-				: args.length === 4
-					? {
-							ctx: args[0],
-							tableName: args[1],
-							operation: 'patch' as const,
-							patchId: args[2],
-							data: args[3],
-						}
-					: args[0];
+		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		const { ctx, tableName, operation, patchId, onFail, data } = input;
+		if (operation === 'patch' && patchId) {
+			assertIdInTable(ctx, tableName, patchId);
+		}
+
 		const indexesData = constructIndexData<
 			S,
 			DataModel,
@@ -172,8 +271,12 @@ export const buildUniqueRowVerifier = <
 			return data;
 		}
 
+		// Loaded at most once per call, and only for a patch that leaves some
+		// index field out.
+		let currentDoc: AnyDoc | null | undefined;
+
 		for (const indexInfo of indexesData) {
-			const { name, fields, identifiers } = indexInfo;
+			const { name, fields, identifiers, queryExistingWithNullish } = indexInfo;
 
 			if (fields.length < 2) {
 				uniqueRowError(
@@ -181,121 +284,66 @@ export const buildUniqueRowVerifier = <
 				);
 			}
 
-			const columnData = constructColumnData(fields, data, {});
+			let row: Record<string, unknown> = data;
 
-			const getExisting = async (cd: ReturnType<typeof constructColumnData>) => {
-				type TableDoc = DocumentByName<DataModel, typeof tableName>;
-				let existingByIndex: TableDoc[] = [];
-
-				if (cd) {
-					existingByIndex = await ctx.db
-						.query(tableName)
-						.withIndex(name, (q: any) =>
-							cd.reduce((query: any, { column, value }) => query.eq(column, value), q),
-						)
-						.collect();
+			if (operation === 'patch') {
+				if (!patchId) {
+					uniqueRowError('Unable to patch document without an id.');
 				}
 
-				if (existingByIndex.length > 1) {
-					console.warn(
-						`There was more than one existing result found for index ${name}. Check the following IDs:`,
-						existingByIndex.map((row) => row._id),
-					);
-					console.warn(
-						'It is recommended that you triage the rows listed above since they have data that go against a rule of row uniqueness.',
-					);
-				}
-
-				return existingByIndex.length > 0 ? existingByIndex[0] : null;
-			};
-
-			const existing = await getExisting(columnData);
-
-			if (operation === 'insert') {
-				if (!existing) {
+				// A patch that doesn't touch the index can't change whether the row is unique.
+				if (!fields.some((field) => topLevelField(field) in data)) {
 					continue;
 				}
 
-				onFail?.({
-					uniqueRow: {
-						existingData: existing,
-					},
-				});
-				uniqueRowError(
-					`Unable to [${operation}] document. In table [${tableName}], there is an existing row that has the same data combination in the columns: [${fields.join(', ')}].`,
-				);
-			}
-
-			if (!patchId) {
-				uniqueRowError('Unable to patch document without an id.');
-			}
-
-			type TableDoc = DocumentByName<DataModel, typeof tableName>;
-
-			const matchedToExisting = (_existing: TableDoc | null, _data: Partial<TableDoc>) => {
-				let idMatchedToExisting: string | null = null;
-
-				if (_existing) {
-					for (const identifier of identifiers) {
-						if (
-							((_existing[identifier as keyof TableDoc] !== undefined &&
-								_data[identifier as keyof TableDoc] !== undefined &&
-								_existing[identifier as keyof TableDoc] === _data[identifier as keyof TableDoc]) ||
-								(identifier === '_id' &&
-									_existing[identifier as keyof TableDoc] === patchId))
-						) {
-							idMatchedToExisting = String(identifier);
-							break;
-						}
+				if (fields.some((field) => !(topLevelField(field) in data))) {
+					if (currentDoc === undefined) {
+						currentDoc = await ctx.db.get(tableName, patchId);
 					}
+
+					if (!currentDoc) {
+						uniqueRowError(`No document found for id ${patchId}`);
+					}
+
+					row = { ...currentDoc, ...data };
 				}
+			}
 
-				return idMatchedToExisting;
-			};
+			const columnData = constructColumnData(fields, row, {
+				allowNullishValue: queryExistingWithNullish === true,
+			});
 
-			const checkExisting = (_existing: TableDoc | null, _data: Partial<TableDoc>) => {
-				const matchedId = matchedToExisting(_existing, _data);
-
-				if (!_existing || matchedId) {
-					return;
-				}
-
-				onFail?.({
-					uniqueRow: {
-						existingData: _existing,
-					},
-				});
-				uniqueRowError(
-					`In '${tableName}' table, there already exists a value match of the columns: [${fields.join(',')}].`,
-				);
-			};
-
-			if (!existing && !columnData) {
-				const match = await ctx.db.get(patchId);
-
-				if (!match) {
-					uniqueRowError(`No document found for id ${patchId}`);
-				}
-
-				const extensiveColumnData = constructColumnData(
-					fields,
-					{
-						...match,
-						...data,
-					},
-					{},
-				);
-
-				if (!extensiveColumnData) {
-					uniqueRowError('Incomplete data when there should have been enough.');
-				}
-
-				const extensiveExisting = await getExisting(extensiveColumnData);
-				checkExisting(extensiveExisting as TableDoc | null, data as Partial<TableDoc>);
+			// A missing or null field means there is nothing to compare against.
+			if (!columnData) {
 				continue;
 			}
 
-			checkExisting(existing as TableDoc | null, data as Partial<TableDoc>);
+			const existing = await findConflict({
+				ctx,
+				tableName,
+				index: name,
+				columns: columnData,
+				// On insert, any row with the same values is a conflict.
+				isSameDocument:
+					operation === 'insert'
+						? () => false
+						: sameDocumentMatcher(identifiers, patchId, data),
+			});
+
+			if (!existing) {
+				continue;
+			}
+
+			onFail?.({
+				uniqueRow: {
+					existingData: existing,
+				},
+			});
+			uniqueRowError(
+				operation === 'insert'
+					? `Unable to [insert] document. In table [${tableName}], there is an existing row that has the same data combination in the columns: [${fields.join(', ')}].`
+					: `In '${tableName}' table, there already exists a value match of the columns: [${fields.join(',')}].`,
+			);
 		}
 
 		return data;
@@ -312,8 +360,11 @@ export const buildUniqueColumnVerifier = <
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	const C extends UniqueColumnConfigData<DataModelForSchema<S>>,
 >(
+	schema: S,
 	config: C,
 ) => {
+	type DataModel = DataModelFromSchemaDefinition<S>;
+
 	const uniqueColumnError = (message: string): never => {
 		throw new ConvexError({
 			message,
@@ -322,72 +373,52 @@ export const buildUniqueColumnVerifier = <
 	};
 
 	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const input =
-			args.length === 3
-				? {
-						ctx: args[0],
-						tableName: args[1],
-						operation: 'insert' as const,
-						data: args[2],
-					}
-				: args.length === 4
-					? {
-							ctx: args[0],
-							tableName: args[1],
-							operation: 'patch' as const,
-							patchId: args[2],
-							data: args[3],
-						}
-					: args[0];
+		const { ctx, tableName, operation, patchId, onFail, data } = parseUniqueVerifyArgs(args);
 
-		const { ctx, tableName, patchId, onFail, data } = input;
-		const tableConfig = config[tableName as keyof typeof config] as
-			| (string | { index: string; identifiers?: string[] })[]
-			| undefined;
+		if (operation === 'patch' && patchId) {
+			assertIdInTable(ctx, tableName, patchId);
+		}
 
-		if (!tableConfig) {
+		const indexesData = constructIndexData<
+			S,
+			DataModel,
+			typeof tableName,
+			UniqueColumnConfigOptions
+		>(schema, tableName, config);
+
+		if (!indexesData) {
 			return data;
 		}
 
-		for (const entry of tableConfig) {
-			const { index, identifiers } = normalizeIndexConfigEntry<UniqueColumnConfigOptions>(
-				entry as any,
-			);
-			const columnName = index.replace('by_', '');
-			const value = data[columnName];
+		for (const { name, fields, identifiers } of indexesData) {
+			// The column is read from the schema rather than guessed from the index
+			// name, so `by_userEmail` on ["email"] works.
+			if (fields.length !== 1) {
+				uniqueColumnError(
+					`Index [${name}] on table [${tableName}] has ${fields.length} fields. 'uniqueColumn' needs a one-field index; use 'uniqueRow' for a combination of fields.`,
+				);
+			}
+
+			const columnName = fields[0]!;
+			const value = readFieldPath(data, columnName);
 
 			if (value === undefined || value === null) {
 				continue;
 			}
 
-			const existing = await ctx.db
-				.query(tableName)
-				.withIndex(index, (q: any) => q.eq(columnName, value))
-				.unique();
+			const existing = await findConflict({
+				ctx,
+				tableName,
+				index: name,
+				columns: [{ column: columnName, value }],
+				// On insert, any row with the same value is a conflict.
+				isSameDocument:
+					operation === 'insert'
+						? () => false
+						: sameDocumentMatcher(identifiers, patchId, data),
+			});
 
 			if (!existing) {
-				continue;
-			}
-
-			let isOwnDocument = false;
-
-			for (const identifier of identifiers) {
-				if (identifier === '_id' && patchId && existing._id === patchId) {
-					isOwnDocument = true;
-					break;
-				}
-
-				if (
-					existing[identifier] !== undefined &&
-					data[identifier] !== undefined &&
-					existing[identifier] === data[identifier]
-				) {
-					isOwnDocument = true;
-					break;
-				}
-			}
-
-			if (isOwnDocument) {
 				continue;
 			}
 

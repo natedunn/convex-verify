@@ -9,6 +9,7 @@ import {
 import { GenericId } from 'convex/values';
 
 import {
+	assertIdInTable,
 	buildDefaultValuesVerifier,
 	buildProtectedColumnsVerifier,
 	buildUniqueColumnVerifier,
@@ -79,7 +80,7 @@ export const verifyConfig = <
 					uniqueColumn: buildUniqueColumnVerifier<
 						SD,
 						NonNullable<typeof configs.uniqueColumn>
-					>(configs.uniqueColumn),
+					>(_schema, configs.uniqueColumn),
 				}
 			: {}),
 	};
@@ -182,6 +183,8 @@ export const verifyConfig = <
 			onFail?: OnFailCallback<D>;
 		},
 	): Promise<void> => {
+		assertIdInTable(ctx, tableName, id);
+
 		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
 		const removedProtectedColumns = new Set<string>();
 
@@ -251,7 +254,7 @@ export const verifyConfig = <
 			});
 		}
 
-		await ctx.db.patch(id, verifiedData);
+		await ctx.db.patch(tableName, id, verifiedData);
 	};
 
 	const dangerouslyPatch = async <
@@ -266,6 +269,8 @@ export const verifyConfig = <
 			onFail?: OnFailCallback<D>;
 		},
 	): Promise<void> => {
+		assertIdInTable(ctx, tableName, id);
+
 		let verifiedData = data as Partial<WithoutSystemFields<DocumentByName<DataModel, TN>>>;
 
 		if (customExtensions.length > 0) {
@@ -304,7 +309,7 @@ export const verifyConfig = <
 			});
 		}
 
-		await ctx.db.patch(id, verifiedData);
+		await ctx.db.patch(tableName, id, verifiedData);
 	};
 
 	return {

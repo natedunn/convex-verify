@@ -26,7 +26,7 @@ pnpm dev
 
 To run a single test file:
 ```bash
-pnpm vitest run src/plugins/uniqueRowConfig.test.ts
+cd packages/convex-verify && pnpm vitest run src/plugins/uniqueRowConfig.test.ts
 ```
 
 ## Architecture
@@ -35,45 +35,35 @@ pnpm vitest run src/plugins/uniqueRowConfig.test.ts
 
 The library uses a **two-phase execution model** for database operations:
 
-1. **Transform Phase** - Modifies data before validation (e.g., applying default values)
-2. **Validate Phase** - Checks data without modifying it (e.g., uniqueness constraints)
+1. **Transform Phase** - Modifies data before validation (default values, protected-column stripping, custom extensions)
+2. **Validate Phase** - Checks data without modifying it (uniqueness constraints)
 
 The main entry point is `verifyConfig()` which creates type-safe `insert`, `patch`, and `dangerouslyPatch` functions.
 
 ### Module Structure
 
-- **`src/core/`** - Core functionality
-  - `verifyConfig.ts` - Main factory function that creates insert/patch operations
-  - `plugin.ts` - Plugin system (`ValidatePlugin`, `createValidatePlugin`, `runValidatePlugins`)
-  - `types.ts` - All TypeScript types and type extraction helpers
+The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` is a demo app.
 
-- **`src/transforms/`** - Transform plugins (affect input types)
-  - `defaultValuesConfig.ts` - Makes fields with defaults optional in insert types
-
-- **`src/configs/`** - Configuration plugins (affect types)
-  - `protectedColumnsConfig.ts` - Prevents certain columns from being patched
-
-- **`src/plugins/`** - Validate plugins (runtime validation, don't affect types)
-  - `uniqueRowConfig.ts` - Enforces composite index uniqueness
-  - `uniqueColumnConfig.ts` - Enforces single-column uniqueness
+- **`src/core/`** - Everything the package ships
+  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `dangerouslyPatch`, `verify`, `config`
+  - `builtins.ts` - Built-in verifiers: `defaultValues`, `protectedColumns`, `uniqueRow`, `uniqueColumn`
+  - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
+  - `types.ts` - TypeScript types and type extraction helpers
 
 - **`src/utils/`** - Shared utilities
-  - `helpers.ts` - Index and column data utilities
+  - `helpers.ts` - Index and column data utilities (reads index fields from the schema)
 
-### Plugin System
+The test files in `src/configs/`, `src/plugins/` and `src/transforms/` test the built-ins through `verifyConfig`. The old wrapper helpers (`uniqueRowConfig()` etc.) were removed.
 
-Plugins implement the `ValidatePlugin` interface with optional `insert` and `patch` verify functions:
+### Execution order
 
-```typescript
-interface ValidatePlugin<Type, Config> {
-  _type: Type;
-  config: Config;
-  verify: {
-    insert?: (context: ValidateContext, data: any) => Promise<any> | any;
-    patch?: (context: ValidateContext, data: any) => Promise<any> | any;
-  };
-}
-```
+- `insert()`: `defaultValues` → custom `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.insert`
+- `patch()`: protected-column strip → `extensions` → `uniqueRow` → `uniqueColumn` → strip again → `ctx.db.patch(tableName, id, value)`
+- `dangerouslyPatch()`: `extensions` → `uniqueRow` → `uniqueColumn` → `ctx.db.patch(tableName, id, value)`
+
+Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation, patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
+
+Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, id, value)`); the id-only forms are kept by Convex only for backwards compatibility.
 
 ### Type System
 
@@ -85,7 +75,7 @@ The library uses conditional types to modify input types based on configuration:
 ### Testing
 
 Tests use `convex-test` with Vitest in edge-runtime environment. Test schema and modules are in `src/__tests__/`:
-- `schema.ts` - Test schema with users, posts, comments tables
+- `schema.ts` - Test schema with users, posts, comments, teams tables
 - `modules.ts` - Module exports for convex-test
 
 Pattern for tests:
@@ -98,10 +88,7 @@ await t.run(async (ctx) => {
 
 ## Package Exports
 
-The package exports from multiple entry points:
+The package exports from these entry points (see `package.json` and `tsup.config.ts`):
 - `convex-verify` - All exports
-- `convex-verify/core` - Core plugin system
-- `convex-verify/transforms` - Transform plugins
-- `convex-verify/configs` - Config plugins
-- `convex-verify/plugins` - Validate plugins
+- `convex-verify/core` - `verifyConfig`, extensions and types
 - `convex-verify/utils` - Utilities

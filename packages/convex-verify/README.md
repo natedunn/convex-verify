@@ -1,7 +1,6 @@
 # convex-verify
 
-Type-safe verification and validation for Convex database operations.
-
+Drop in and composable utilities for validating, transforming, and protecting writes in your Convex database.
 
 ## Features
 
@@ -9,17 +8,19 @@ Type-safe verification and validation for Convex database operations.
 - **Default values** - Make fields optional in `insert()` with automatic defaults
 - **Protected columns** - Prevent accidental updates to critical fields in `patch()`
 - **Unique constraints** - Enforce unique rows and columns using your indexes
-- **Extensible** - Create your own validation extensions
+- **Extensible** - Create your own validation and mutation extensions
 
 ## Installation
 
 ```bash
-pnpm install convex-verify
+pnpm add convex-verify
+npm install convex-verify
+bun add convex-verify
 ```
 
 **Peer Dependencies:**
 
-- `convex` >= 1.34.1
+- `convex` >= 1.34.1 (tested with 1.34.1 and 1.51.2)
 
 ## Quick Start
 
@@ -157,6 +158,8 @@ const { insert } = verifyConfig(schema, {
 });
 ```
 
+A default applies when a field is missing or explicitly `undefined`, like a JavaScript default parameter. So `{ status: args.status }` keeps the default when `args.status` wasn't passed.
+
 ### Async Values
 
 ```ts
@@ -221,11 +224,13 @@ await dangerouslyPatch(ctx, "posts", id, {
 
 **Note:** `dangerouslyPatch()` still runs validation extensions - only the type restriction is bypassed.
 
+Both `patch()` and `dangerouslyPatch()` check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)`.
+
 ---
 
 ## `uniqueRow`
 
-Enforces uniqueness across multiple columns using composite indexes. Useful for things like "unique slug per author" or "unique name per organization".
+Enforces uniqueness across multiple columns using composite indexes (two or more fields). Useful for things like "unique slug per author" or "unique name per organization". For a single column, use `uniqueColumn`.
 
 ### Usage
 
@@ -253,13 +258,28 @@ const { verify } = verifyConfig(schema, {
 });
 ```
 
-The `identifiers` option controls which fields are checked when determining if a conflicting row is actually the same document (useful during patch operations).
+The `identifiers` option controls which fields are checked when determining if a conflicting row is actually the same document during a patch. `_id` is always included. On insert, every matching row is a conflict.
+
+### Missing and `null` values
+
+A row is only checked when every field of the index has a value. Rows with a missing (`undefined`) or `null` field never conflict, like SQL's `NULLS DISTINCT`. To treat missing and `null` as ordinary values, set `queryExistingWithNullish`:
+
+```ts
+const { insert } = verifyConfig(schema, {
+	uniqueRow: {
+		// At most one team per org without a name
+		teams: [{ index: "by_org_name", queryExistingWithNullish: true }],
+	},
+});
+```
+
+A `patch()` that doesn't touch any field of the index skips the check, since it can't change whether the row is unique.
 
 ---
 
 ## `uniqueColumn`
 
-Enforces uniqueness on single columns using indexes. Useful for email addresses, usernames, slugs, etc.
+Enforces uniqueness on single columns using one-field indexes. Useful for email addresses, usernames, slugs, etc. For a combination of fields, use `uniqueRow`.
 
 ### Usage
 
@@ -272,10 +292,20 @@ const { verify } = verifyConfig(schema, {
 });
 ```
 
-The column name is derived from the index name by removing the `by_` prefix:
+The checked column is the index's field, read from your schema, so the index can have any name. Nested fields work too:
 
-- `by_username` → checks `username` column
-- `by_email` → checks `email` column
+```ts
+users: defineTable({
+	email: v.string(),
+	externalId: v.string(),
+	profile: v.object({ handle: v.string() }),
+})
+	.index("by_email", ["email"]) // checks `email`
+	.index("by_clerk", ["externalId"]) // checks `externalId`
+	.index("by_handle", ["profile.handle"]), // checks the nested `profile.handle`
+```
+
+TypeScript only accepts one-field indexes here (and indexes with two or more fields in `uniqueRow`). Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules.
 
 ### With Options
 
@@ -316,6 +346,7 @@ Version `2.0.0` removes the old helper-wrapper API:
 - `protectedColumnsConfig`
 - `uniqueRowConfig`
 - `uniqueColumnConfig`
+
 
 ---
 
@@ -427,7 +458,7 @@ const ownership = createExtension<typeof schema>(async (input) => {
 		return input.data;
 	}
 
-	const doc = await input.ctx.db.get(input.patchId);
+	const doc = await input.ctx.db.get(input.tableName, input.patchId);
 	const identity = await input.ctx.auth.getUserIdentity();
 
 	if (doc?.ownerId !== identity?.subject) {
@@ -478,6 +509,7 @@ Built-in validation extensions throw `ConvexError` with these codes:
 
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected
+- `ID_TABLE_MISMATCH_ERROR` - A patch was given an id from a different table
 
 ---
 

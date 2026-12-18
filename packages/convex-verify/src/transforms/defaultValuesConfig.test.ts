@@ -159,38 +159,32 @@ describe("defaultValuesConfig", () => {
 		it("generates fresh values for each insert", async () => {
 			const t = convexTest(schema, modules);
 
-			const timestamps: number[] = [];
+			// Timers are not available inside Convex mutations (and Date.now() is
+			// frozen per mutation), so use a counter to prove the config function
+			// is re-evaluated for every insert.
+			let counter = 0;
 			const { insert } = verifyConfig(schema, {
-				defaultValues: () => {
-					const now = Date.now();
-					timestamps.push(now);
-					return {
-						posts: { views: now },
-					};
-				},
+				defaultValues: () => ({
+					posts: { views: ++counter },
+				}),
 			});
 
 			await t.run(async (ctx) => {
-				await insert(ctx, "posts", {
+				const id1 = await insert(ctx, "posts", {
 					title: "Post 1",
 					slug: "post-1",
 					authorId: "author123",
 				});
-
-				// Small delay to ensure different timestamp
-				await new Promise((resolve) => setTimeout(resolve, 5));
-
-				await insert(ctx, "posts", {
+				const id2 = await insert(ctx, "posts", {
 					title: "Post 2",
 					slug: "post-2",
 					authorId: "author123",
 				});
+
+				expect((await ctx.db.get("posts", id1))?.views).toBe(1);
+				expect((await ctx.db.get("posts", id2))?.views).toBe(2);
 			});
-
-			// Timestamps should be different (dynamic generation)
-			expect(timestamps.length).toBe(2);
 		});
-
 	});
 
 	describe("async config", () => {
@@ -199,8 +193,8 @@ describe("defaultValuesConfig", () => {
 
 			const { insert } = verifyConfig(schema, {
 				defaultValues: async () => {
-					// Simulate async operation
-					await new Promise((resolve) => setTimeout(resolve, 1));
+					// Simulate async work (timers are not allowed in mutations)
+					await Promise.resolve();
 					return {
 						posts: { status: "pending-review", views: 0 },
 					};

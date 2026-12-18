@@ -10,6 +10,7 @@ import {
 	IndexConfigBaseOptions,
 	NormalizedIndexConfig,
 	normalizeIndexConfigEntry,
+	UniqueColumnConfigData,
 	UniqueRowConfigData,
 } from "../core/types";
 
@@ -29,6 +30,27 @@ export const getTableIndexes = <
 ) => {
 	return schema.tables[tableName][" indexes"]();
 };
+
+/**
+ * Reads a field by its index path. Index fields can be nested, like
+ * `"profile.email"`, so a plain `data[field]` lookup isn't enough.
+ */
+export const readFieldPath = (data: unknown, path: string): unknown => {
+	let value: any = data;
+	for (const segment of path.split(".")) {
+		if (value === null || typeof value !== "object") {
+			return undefined;
+		}
+		value = value[segment];
+	}
+	return value;
+};
+
+/**
+ * The top-level field a path starts with. A patch replaces whole top-level
+ * fields, so this is what tells whether a patch touches a nested index field.
+ */
+export const topLevelField = (path: string) => path.split(".")[0]!;
 
 /**
  * Generate column data from fields and data object
@@ -54,7 +76,7 @@ export const constructColumnData = <
 	const columnData = fields
 		.map((_, index) => {
 			const column = fields?.[index];
-			const value = data?.[column];
+			const value = readFieldPath(data, column);
 
 			if (
 				!column ||
@@ -91,7 +113,7 @@ export const constructIndexData = <
 >(
 	schema: S,
 	tableName: TN,
-	indexConfig?: UniqueRowConfigData<DataModel>,
+	indexConfig?: UniqueRowConfigData<DataModel> | UniqueColumnConfigData<DataModel>,
 ):
 	| (NormalizedIndexConfig<Options> & { name: string; fields: string[] })[]
 	| undefined => {

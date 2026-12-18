@@ -227,6 +227,47 @@ function assertInlineVerifyConfigTypes(
 	// @ts-expect-error defaultValues was not configured
 	void uniquenessOnly.verify.defaultValues;
 
+	// Convex's built-in system indexes cannot back a uniqueness rule.
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			// @ts-expect-error by_creation_time is a system index
+			users: ['by_creation_time'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			// @ts-expect-error by_id is a system index
+			posts: ['by_id'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			users: [{ index: 'by_email', identifiers: ['clerkId'] }],
+		},
+	});
+
+	// uniqueColumn needs a one-field index, uniqueRow needs two or more.
+	void verifyConfig(schema, {
+		uniqueColumn: {
+			// @ts-expect-error by_org_name has two fields: use uniqueRow
+			teams: ['by_org_name'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueRow: {
+			// @ts-expect-error by_email has one field: use uniqueColumn
+			users: ['by_email'],
+		},
+	});
+
+	void verifyConfig(schema, {
+		uniqueColumn: { users: ['by_profile_handle'] },
+		uniqueRow: { teams: ['by_org_code'] },
+	});
+
 	// @ts-expect-error defaultValues was not configured
 	void uniquenessOnly.config.defaultValues;
 }

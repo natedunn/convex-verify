@@ -11,7 +11,7 @@ export const createUser = mutation({
 		await verify.uniqueColumn(ctx, "users", args);
 
 		const id = await insert(ctx, "users", args);
-		return ctx.db.get(id);
+		return ctx.db.get("users", id);
 	},
 });
 
@@ -29,7 +29,7 @@ export const updateUser = mutation({
 		name: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		const user = await ctx.db.get(args.id);
+		const user = await ctx.db.get("users", args.id);
 		if (!user) {
 			throw new ConvexError("User not found");
 		}

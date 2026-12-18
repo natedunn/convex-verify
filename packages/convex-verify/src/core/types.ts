@@ -107,14 +107,49 @@ export type IndexConfigBaseOptions = {
 	identifiers?: string[];
 };
 
+/**
+ * Index names Convex creates on every table. They can't back a uniqueness rule:
+ * `_id` is already unique and `_creationTime` isn't a user field.
+ */
+export type SystemIndexName = 'by_id' | 'by_creation_time';
+
+/**
+ * Index names a user defined on table `K`, without Convex's system indexes.
+ */
+export type UserIndexName<DM extends DMGeneric, K extends keyof DM> = Exclude<
+	keyof Indexes<NamedTableInfo<DM, K>>,
+	SystemIndexName
+>;
+
+/**
+ * User indexes on table `K` with exactly one field. Convex appends
+ * `_creationTime` to every index's field list, so a one-field index is typed
+ * as `[field, "_creationTime"]`.
+ */
+export type SingleFieldIndexName<DM extends DMGeneric, K extends keyof DM> = {
+	[I in UserIndexName<DM, K>]: Indexes<NamedTableInfo<DM, K>>[I] extends readonly [
+		any,
+		'_creationTime',
+	]
+		? I
+		: never;
+}[UserIndexName<DM, K>];
+
+/** User indexes on table `K` with two or more fields. */
+export type MultiFieldIndexName<DM extends DMGeneric, K extends keyof DM> = Exclude<
+	UserIndexName<DM, K>,
+	SingleFieldIndexName<DM, K>
+>;
+
 export type IndexConfigEntry<
 	DM extends DMGeneric,
 	K extends keyof DM,
 	Options extends IndexConfigBaseOptions = IndexConfigBaseOptions,
+	IndexName extends PropertyKey = UserIndexName<DM, K>,
 > =
-	| keyof Indexes<NamedTableInfo<DM, K>>
+	| IndexName
 	| ({
-			index: keyof Indexes<NamedTableInfo<DM, K>>;
+			index: IndexName;
 			identifiers?: (keyof NamedTableInfo<DM, K>['document'])[];
 	  } & Omit<Options, 'identifiers'>);
 
@@ -150,13 +185,21 @@ export function normalizeIndexConfigEntry<
 // =============================================================================
 
 export type UniqueRowConfigOptions = IndexConfigBaseOptions & {
+	/**
+	 * By default a row is only checked when every field of the index has a
+	 * value, so rows with a missing (`undefined`) or `null` field never
+	 * conflict, like SQL's `NULLS DISTINCT`. Set this to `true` to treat missing
+	 * and `null` values as ordinary values, like `NULLS NOT DISTINCT`.
+	 */
 	queryExistingWithNullish?: boolean;
 };
 
+/** `uniqueRow` takes indexes with two or more fields; use `uniqueColumn` for one field. */
 export type UniqueRowConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
 	DM,
 	K,
-	UniqueRowConfigOptions
+	UniqueRowConfigOptions,
+	MultiFieldIndexName<DM, K>
 >;
 
 export type UniqueRowConfigData<DM extends DMGeneric> = {
@@ -169,10 +212,12 @@ export type UniqueRowConfigData<DM extends DMGeneric> = {
 
 export type UniqueColumnConfigOptions = IndexConfigBaseOptions;
 
+/** `uniqueColumn` takes one-field indexes; use `uniqueRow` for a combination of fields. */
 export type UniqueColumnConfigEntry<DM extends DMGeneric, K extends keyof DM> = IndexConfigEntry<
 	DM,
 	K,
-	UniqueColumnConfigOptions
+	UniqueColumnConfigOptions,
+	SingleFieldIndexName<DM, K>
 >;
 
 export type UniqueColumnConfigData<DM extends DMGeneric> = {
