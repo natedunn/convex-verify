@@ -47,6 +47,8 @@ export type {
 	PatchInput,
 	DangerousInsertInput,
 	DangerousPatchInput,
+	ReplaceInput,
+	DangerousReplaceInput,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
 	// Direct verify types

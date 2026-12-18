@@ -449,6 +449,47 @@ function assertForwardedObjectsAreChecked(
 
 void assertForwardedObjectsAreChecked;
 
+function assertReplaceTypes(
+	ctx: MutationCtxForSchema<typeof schema>,
+	postId: GenericId<'posts'>,
+	userId: GenericId<'users'>,
+	args: { title: string; slug: string; orgId: string },
+) {
+	const { patch, replace, dangerouslyReplace } = verifyConfig(schema, {
+		columns: {
+			posts: {
+				status: { value: 'draft' },
+				orgId: { frozen: true },
+				authorId: { value: 'system', managedByConfigOnly: true, frozen: true },
+				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
+			},
+		},
+	});
+
+	// Same input as insert: columns with a value are optional; frozen and managed are blocked.
+	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x' });
+	// @ts-expect-error title is required: replace writes a whole document
+	void replace(ctx, 'posts', postId, { slug: 'x' });
+	// @ts-expect-error orgId is frozen: replace keeps its stored value
+	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x', orgId: 'o' });
+	// @ts-expect-error orgId is frozen, also in a forwarded object
+	void replace(ctx, 'posts', postId, args);
+	// @ts-expect-error updatedAt is managedByConfigOnly
+	void replace(ctx, 'posts', postId, { title: 'x', slug: 'x', updatedAt: 1 });
+	// @ts-expect-error the id is from another table
+	void replace(ctx, 'posts', userId, { title: 'x', slug: 'x' });
+	// @ts-expect-error the id is from another table
+	void patch(ctx, 'posts', userId, { title: 'x' });
+
+	// dangerouslyReplace takes any column; frozen ones are optional (kept when left out).
+	void dangerouslyReplace(ctx, 'posts', postId, args);
+	void dangerouslyReplace(ctx, 'posts', postId, { title: 'x', slug: 'x', authorId: 'a', updatedAt: 1 });
+	// @ts-expect-error title is still required
+	void dangerouslyReplace(ctx, 'posts', postId, { slug: 'x' });
+}
+
+void assertReplaceTypes;
+
 describe('verifyConfig compile-time assertions', () => {
 	it('keeps the type assertions file in the runtime suite', () => {
 		expect(true).toBe(true);

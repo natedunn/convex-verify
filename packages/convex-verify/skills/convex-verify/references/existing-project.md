@@ -37,16 +37,16 @@ npm install convex-verify
 import { verifyConfig } from "convex-verify";
 import schema from "./schema";
 
-export const { insert, patch, dangerouslyInsert, dangerouslyPatch } = verifyConfig(schema, {});
+export const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace } = verifyConfig(schema, {});
 ```
 
-With no rules, `insert` and `patch` behave like `ctx.db.insert` and `ctx.db.patch`. They also check that a patched id belongs to the named table. That lets you switch call sites over before any rule exists:
+With no rules, `insert`, `patch` and `replace` behave like `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. They also check that a patched or replaced id belongs to the named table. That lets you switch call sites over before any rule exists:
 
 | Before | After |
 | --- | --- |
 | `ctx.db.insert("posts", data)` | `insert(ctx, "posts", data)` |
 | `ctx.db.patch(id, data)` or `ctx.db.patch("posts", id, data)` | `patch(ctx, "posts", id, data)` |
-| `ctx.db.replace(id, doc)` | No helper in 2.0. On a table with rules, use `patch`. To remove a field with `patch`, pass it as `undefined`. |
+| `ctx.db.replace(id, doc)` or `ctx.db.replace("posts", id, doc)` | `replace(ctx, "posts", id, doc)` |
 
 The helpers need the whole mutation `ctx`, not only `ctx.db`, because value functions read `ctx.auth`. Change helper functions that take `db` to take `ctx: MutationCtx` (from `./_generated/server`).
 

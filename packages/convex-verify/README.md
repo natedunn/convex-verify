@@ -40,7 +40,7 @@ import { ConvexError } from "convex/values";
 
 import schema from "./schema";
 
-export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = verifyConfig(
+export const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(
 	schema,
 	{
 		columns: {
@@ -119,7 +119,7 @@ config.uniqueRow.posts; // typed configured options
 Main configuration function. It accepts inline schema-aware config and returns typed mutation helpers plus a direct `verify` registry.
 
 ```ts
-const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = verifyConfig(schema, {
+const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(schema, {
   columns?: {
     posts?: { status?: { value: "draft" }; authorId?: { frozen: true } };
   },
@@ -139,8 +139,10 @@ const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify, config } = v
 | ------------------- | --------------------------------------------------------------------------------- |
 | `insert`            | Insert with column rules applied, then extensions and uniqueness checks           |
 | `patch`             | Patch with column rules applied, then extensions and uniqueness checks            |
+| `replace`           | Replace a whole document, like `ctx.db.replace`; frozen columns keep their value  |
 | `dangerouslyInsert` | Insert that may also set `managedByConfigOnly` columns                            |
 | `dangerouslyPatch`  | Patch that may also set `frozen` and `managedByConfigOnly` columns                |
+| `dangerouslyReplace`| Replace that may also set `frozen` and `managedByConfigOnly` columns              |
 | `verify`            | Built-in verifier functions for configured features only                          |
 | `config`            | Passive typed snapshot of the built-in config that was passed in                  |
 
@@ -174,6 +176,7 @@ What each write does:
 
 - **`insert`** fills every column with a `value` that the caller left out (or passed as `undefined`, like a JavaScript default parameter). `managedByConfigOnly` columns always get their value.
 - **`patch`** never fills plain values: values fill documents, not changes. It writes `managedByConfigOnly` columns again, unless they're `frozen`.
+- **`replace`** writes a whole document over an existing one, like Convex's `ctx.db.replace`: fields you leave out are removed. It takes the same input as `insert` and fills values the same way. `frozen` columns can't be passed and keep their stored value (their `value` never runs again), and `managedByConfigOnly` columns that aren't frozen are written again, as on a patch. So leaving a column out only removes it when it has no rule.
 - **Passing a column a rule blocks** is a TypeScript error, and a `ConvexError` with code `COLUMN_RULE_ERROR` from untyped code. Nothing is stripped silently. The error names the rule and the escape hatch, e.g. `"orgId" is frozen: it can't change after insert. Use dangerouslyPatch() to change it.` On a patch, passing a frozen column as `undefined` counts as a change too, since it would remove the field.
 
 ### Value functions
@@ -194,13 +197,13 @@ A plain `value` function only runs when the caller left the column out, so its r
 
 ### Types
 
-- `managedByConfigOnly` columns are blocked in `insert()` and `patch()`, and `frozen` columns in `patch()`. A blocked column is typed `ManagedColumnBlocked` or `FrozenColumnBlocked`, which no value fits. So passing one is a type error, even inside a forwarded object or a spread like `patch(ctx, "posts", id, args)`. The one gap is a literal `undefined`, which TypeScript allows on an optional key: on a patch the runtime still refuses it.
-- Columns with a `value` are optional in `insert()`.
+- `managedByConfigOnly` columns are blocked in `insert()`, `patch()` and `replace()`, and `frozen` columns in `patch()` and `replace()`. A blocked column is typed `ManagedColumnBlocked` or `FrozenColumnBlocked`, which no value fits. So passing one is a type error, even inside a forwarded object or a spread like `patch(ctx, "posts", id, args)`. The one gap is a literal `undefined`, which TypeScript allows on an optional key: on a patch the runtime still refuses it.
+- Columns with a `value` are optional in `insert()` and `replace()`.
 - Each `value` is checked against the column's type, and `managedByConfigOnly` without a `value` is a type error (nothing could ever write the column).
 
-### Escape hatches: `dangerouslyInsert()` and `dangerouslyPatch()`
+### Escape hatches: `dangerouslyInsert()`, `dangerouslyPatch()` and `dangerouslyReplace()`
 
-They let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `insert()` and `patch()`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` still rewrites `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it.
+They let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions and uniqueness checks still run. Columns you leave out are handled as in `insert()`, `patch()` and `replace()`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` and `dangerouslyReplace()` still rewrite `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it. `dangerouslyReplace()` keeps a frozen column you leave out; pass it as `undefined` to remove it.
 
 ```ts
 // Import a post and keep its original author and timestamp.
@@ -208,11 +211,15 @@ await dangerouslyInsert(ctx, "posts", { ...imported, authorId: imported.authorId
 
 // Move a post to another org on purpose.
 await dangerouslyPatch(ctx, "posts", id, { orgId: newOrgId });
+
+// Restore a post from a backup, exactly as it was.
+const { _id, _creationTime, ...saved } = backup;
+await dangerouslyReplace(ctx, "posts", id, saved);
 ```
 
-Use them for rare, deliberate exceptions: seeding, imports, migrations, admin fixes. A product feature that routinely changes a frozen column is a sign the column shouldn't be frozen.
+Use them for rare, deliberate exceptions: seeding, imports, migrations, restoring backups, admin fixes. A product feature that routinely changes a frozen column is a sign the column shouldn't be frozen.
 
-Both patch methods check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)`.
+The patch and replace methods check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)` and `ctx.db.replace(tableName, id, value)`.
 
 ### Direct Verifier Calls
 
@@ -333,7 +340,7 @@ Behaviour changes to check:
 - **`patch()` throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`, and `onFail`'s `editableColumn` and `requiredColumn` are gone. Code that relied on the stripping should stop sending the column, or use `dangerouslyPatch()`. TypeScript flags these calls, forwarded objects included.
 - **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
 - **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
-- **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author) and `dangerouslyInsert()`.
+- **New:** `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author), `dangerouslyInsert()`, and `replace()` / `dangerouslyReplace()`. In 1.x a `ctx.db.replace` skipped every rule. Extensions now also get `operation: "replace"`, with the whole document as `data`.
 
 Uniqueness fixes that can refuse writes that 1.x allowed:
 
@@ -353,7 +360,7 @@ The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqu
 
 ## Custom Extensions
 
-Custom extensions let you add your own validation and transformation logic that runs during `insert()` and `patch()` operations.
+Custom extensions let you add your own validation and transformation logic that runs during `insert()`, `patch()` and `replace()` operations.
 
 ### Use Cases
 
@@ -370,7 +377,7 @@ Custom extensions let you add your own validation and transformation logic that 
 - Extensions **cannot modify types** - they can change runtime data, but not the TypeScript types
 - Extensions may **return modified data** - use this to sanitize, normalize, or enrich payloads
 - Custom extensions from `extensions: []` run **before** built-in `uniqueRow` / `uniqueColumn` configs
-- Extensions may write `managedByConfigOnly` columns (they're part of the config), but not `frozen` ones during a `patch()`: that's a `COLUMN_RULE_ERROR`. Use `dangerouslyPatch()` for that
+- Extensions may write `managedByConfigOnly` columns (they're part of the config), but not change `frozen` ones during a `patch()` or `replace()`: that's a `COLUMN_RULE_ERROR`. Use `dangerouslyPatch()` or `dangerouslyReplace()` for that
 - Extension errors should use `ConvexError` for proper error handling on the client
 
 ### Execution Order
@@ -379,7 +386,8 @@ Custom extensions always run before built-in uniqueness checks.
 
 - `insert()`: column rules → custom `extensions` → `uniqueRow` → `uniqueColumn`
 - `patch()`: column rules → custom `extensions` → frozen check → `uniqueRow` → `uniqueColumn`
-- `dangerouslyInsert()` / `dangerouslyPatch()`: the same, with `managedByConfigOnly` and `frozen` lifted
+- `replace()`: column rules (frozen columns carried over) → custom `extensions` → frozen check → `uniqueRow` → `uniqueColumn`
+- `dangerouslyInsert()` / `dangerouslyPatch()` / `dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
 
 Column rules are a preprocessing step, not an entry in the custom `extensions` array.
 
@@ -413,7 +421,7 @@ const normalizeEmail = createExtension(schema, (input) => {
 ```
 
 Use a single `input` parameter instead of destructuring when you want narrowing.
-That lets TypeScript narrow `data` from both `tableName` and `operation`.
+That lets TypeScript narrow `data` from both `tableName` and `operation`: a whole document on `"insert"` and `"replace"`, only the changed fields on `"patch"`.
 
 ### Extension Context
 
@@ -423,8 +431,8 @@ Your extension function receives:
 type ExtensionInput = {
 	ctx: GenericMutationCtx; // Convex mutation context (has ctx.db, etc.)
 	tableName: string; // Table being operated on
-	operation: "insert" | "patch";
-	patchId?: GenericId; // Document ID (patch only)
+	operation: "insert" | "patch" | "replace";
+	patchId?: GenericId; // Document ID (patch and replace)
 	schema: SchemaDefinition; // Schema reference
 	onFail?: OnFailCallback; // The caller's onFail, if it passed one
 	data: unknown; // The data so far: column rules and earlier extensions have run
@@ -512,7 +520,7 @@ The built-in rules throw `ConvexError` with these codes:
 - `COLUMN_RULE_ERROR` - A column rule refused the write (`data.column` names the column)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected
-- `ID_TABLE_MISMATCH_ERROR` - A patch was given an id from a different table
+- `ID_TABLE_MISMATCH_ERROR` - A patch or replace was given an id from a different table
 
 ---
 
@@ -521,7 +529,8 @@ The built-in rules throw `ConvexError` with these codes:
 This library provides full type inference:
 
 - `insert()` types make columns with a `value` optional and block `managedByConfigOnly` columns
-- `patch()` types block `frozen` and `managedByConfigOnly` columns, including in forwarded objects
+- `patch()` and `replace()` types block `frozen` and `managedByConfigOnly` columns, including in forwarded objects
+- An id from another table is reported as the wrong id, as in Convex's own `ctx.db.patch`
 - All configs are type-checked against your schema
 - Index names are validated against your schema's indexes
 

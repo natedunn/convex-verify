@@ -338,6 +338,13 @@ export type ColumnRulesForTable<VC, TN> = VC extends { columns: infer C }
 		: {}
 	: {};
 
+/**
+ * Stops TypeScript inferring a union of tables from a mismatched id, so an id
+ * from another table is reported as the wrong id (the same trick as Convex's
+ * own `ctx.db.patch`).
+ */
+export type NonUnion<T> = T extends never ? never : T;
+
 type KeysWhere<R, Match> = {
 	[K in keyof R]-?: R[K] extends Match ? K : never;
 }[keyof R];
@@ -351,7 +358,7 @@ export type ManagedKeysForTable<VC, TN> = KeysWhere<
 	{ managedByConfigOnly: true }
 >;
 
-/** Columns of `TN` that can't change after insert: never in patch input. */
+/** Columns of `TN` that can't change after insert: never in patch or replace input. */
 export type FrozenKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { frozen: true }>;
 
 /** `MakeOptional` for each member of a union. */
@@ -371,10 +378,10 @@ type DocFor<
  * an unknown key.
  */
 export type ManagedColumnBlocked = {
-	readonly 'managedByConfigOnly: only the config writes this column. Use dangerouslyInsert() or dangerouslyPatch() to set it.': never;
+	readonly 'managedByConfigOnly: only the config writes this column. Use dangerouslyInsert(), dangerouslyPatch() or dangerouslyReplace() to set it.': never;
 };
 export type FrozenColumnBlocked = {
-	readonly "frozen: this column can't change after insert. Use dangerouslyPatch() to change it.": never;
+	readonly "frozen: this column can't change after insert. Use dangerouslyPatch() or dangerouslyReplace() to change it.": never;
 };
 
 /** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
@@ -414,6 +421,45 @@ export type PatchInput<
 				>
 			: never
 		: never;
+
+/**
+ * What `replace` accepts: the same as `insert`, but frozen columns are blocked
+ * too, because replace keeps their stored value.
+ */
+export type ReplaceInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? Prettify<
+					MakeOptional<
+						Omit<Doc, (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) & keyof Doc>,
+						ValueKeysForTable<VC, TN> & keyof Doc
+					> & {
+						[K in (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) &
+							keyof Doc]?: K extends FrozenKeysForTable<VC, TN>
+							? FrozenColumnBlocked
+							: ManagedColumnBlocked;
+					}
+				>
+			: never
+		: never;
+
+/**
+ * What `dangerouslyReplace` accepts: any column. Columns with a value are
+ * optional, and so are frozen columns, which keep their stored value when
+ * left out.
+ */
+export type DangerousReplaceInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+> = DistributiveMakeOptional<
+	DocFor<S, TN>,
+	ValueKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>
+>;
 
 /** What `dangerouslyInsert` accepts: any column; columns with a value are optional. */
 export type DangerousInsertInput<

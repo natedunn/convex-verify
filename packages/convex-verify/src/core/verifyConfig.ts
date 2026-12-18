@@ -9,6 +9,7 @@ import { GenericId } from 'convex/values';
 
 import {
 	applyColumnRules,
+	assertFrozenColumnsUnchanged,
 	assertIdInTable,
 	assertNoFrozenColumns,
 	buildColumnsVerifier,
@@ -20,10 +21,13 @@ import {
 	ConfigRegistry,
 	DangerousInsertInput,
 	DangerousPatchInput,
+	DangerousReplaceInput,
 	InsertInput,
 	MutationCtxForSchema,
+	NonUnion,
 	OnFailCallback,
 	PatchInput,
+	ReplaceInput,
 	ValidateVerifyConfig,
 	VerifyConfigInput,
 	VerifyRegistry,
@@ -95,15 +99,22 @@ export const verifyConfig = <
 	const runChecks = async (
 		ctx: MutationCtxForSchema<SD>,
 		tableName: string,
-		patchId: string | undefined,
+		write: { operation: 'insert' } | { operation: 'patch' | 'replace'; id: string },
 		data: Record<string, unknown>,
 		onFail: OnFailCallback<any> | undefined,
 		dangerously: boolean,
 	) => {
 		const base =
-			patchId === undefined
+			write.operation === 'insert'
 				? { ctx, tableName, operation: 'insert' as const, onFail, schema: _schema }
-				: { ctx, tableName, operation: 'patch' as const, patchId, onFail, schema: _schema };
+				: {
+						ctx,
+						tableName,
+						operation: write.operation,
+						patchId: write.id,
+						onFail,
+						schema: _schema,
+					};
 
 		let verifiedData = data;
 
@@ -114,8 +125,13 @@ export const verifyConfig = <
 			})) as typeof verifiedData;
 		}
 
-		if (patchId !== undefined && !dangerously) {
-			assertNoFrozenColumns(columnsConfig, tableName, verifiedData);
+		if (!dangerously) {
+			if (write.operation === 'patch') {
+				assertNoFrozenColumns(columnsConfig, tableName, verifiedData);
+			}
+			if (write.operation === 'replace') {
+				assertFrozenColumnsUnchanged(columnsConfig, tableName, data, verifiedData);
+			}
 		}
 
 		if (builtins.uniqueRow) {
@@ -140,7 +156,14 @@ export const verifyConfig = <
 			operation: 'insert',
 			dangerously,
 		});
-		const verifiedData = await runChecks(ctx, tableName, undefined, withColumns, onFail, dangerously);
+		const verifiedData = await runChecks(
+			ctx,
+			tableName,
+			{ operation: 'insert' },
+			withColumns,
+			onFail,
+			dangerously,
+		);
 		return await ctx.db.insert(tableName as any, verifiedData as any);
 	};
 
@@ -157,8 +180,47 @@ export const verifyConfig = <
 			operation: 'patch',
 			dangerously,
 		});
-		const verifiedData = await runChecks(ctx, tableName, id, withColumns, onFail, dangerously);
+		const verifiedData = await runChecks(
+			ctx,
+			tableName,
+			{ operation: 'patch', id },
+			withColumns,
+			onFail,
+			dangerously,
+		);
 		await ctx.db.patch(tableName as any, id as any, verifiedData as any);
+	};
+
+	const writeReplace = async (
+		ctx: MutationCtxForSchema<SD>,
+		tableName: string,
+		id: string,
+		data: Record<string, unknown>,
+		onFail: OnFailCallback<any> | undefined,
+		dangerously: boolean,
+	) => {
+		assertIdInTable(ctx, tableName, id);
+		const current = (await ctx.db.get(tableName as any, id as any)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!current) {
+			throw new Error(`replace: there is no document in [${tableName}] with id ${id}.`);
+		}
+		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
+			operation: 'replace',
+			dangerously,
+			current,
+		});
+		const verifiedData = await runChecks(
+			ctx,
+			tableName,
+			{ operation: 'replace', id },
+			withColumns,
+			onFail,
+			dangerously,
+		);
+		await ctx.db.replace(tableName as any, id as any, verifiedData as any);
 	};
 
 	/**
@@ -181,7 +243,7 @@ export const verifyConfig = <
 	const patch = async <const TN extends TableNamesInDataModel<DataModel>>(
 		ctx: MutationCtxForSchema<SD>,
 		tableName: TN,
-		id: GenericId<TN>,
+		id: GenericId<NonUnion<TN>>,
 		data: PatchInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
@@ -210,18 +272,52 @@ export const verifyConfig = <
 	const dangerouslyPatch = async <const TN extends TableNamesInDataModel<DataModel>>(
 		ctx: MutationCtxForSchema<SD>,
 		tableName: TN,
-		id: GenericId<TN>,
+		id: GenericId<NonUnion<TN>>,
 		data: DangerousPatchInput<SD, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
 		await writePatch(ctx, tableName, id, data as any, options?.onFail, true);
 	};
 
+	/**
+	 * Replaces a document, like Convex's `ctx.db.replace`: fields you leave out
+	 * are removed. It takes the same input as `insert`, so columns with a
+	 * `value` get it. `frozen` columns can't be passed and keep their stored
+	 * value; `managedByConfigOnly` columns that aren't frozen are written again.
+	 */
+	const replace = async <const TN extends TableNamesInDataModel<DataModel>>(
+		ctx: MutationCtxForSchema<SD>,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		data: ReplaceInput<SD, VC, TN>,
+		options?: Options<TN>,
+	): Promise<void> => {
+		await writeReplace(ctx, tableName, id, data as any, options?.onFail, false);
+	};
+
+	/**
+	 * Replaces a document with exactly what you pass, including `frozen` and
+	 * `managedByConfigOnly` columns: for restoring a backup. A frozen column you
+	 * leave out keeps its stored value; pass it as `undefined` to remove it.
+	 * Extensions and uniqueness checks still run.
+	 */
+	const dangerouslyReplace = async <const TN extends TableNamesInDataModel<DataModel>>(
+		ctx: MutationCtxForSchema<SD>,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		data: DangerousReplaceInput<SD, VC, TN>,
+		options?: Options<TN>,
+	): Promise<void> => {
+		await writeReplace(ctx, tableName, id, data as any, options?.onFail, true);
+	};
+
 	return {
 		insert,
 		patch,
+		replace,
 		dangerouslyInsert,
 		dangerouslyPatch,
+		dangerouslyReplace,
 		verify,
 		config,
 	};
