@@ -6,6 +6,7 @@ import {
 	TableNamesInDataModel,
 } from 'convex/server';
 import { GenericId } from 'convex/values';
+import type { GenericDatabaseWriter } from 'convex/server';
 
 import {
 	applyColumnRules,
@@ -17,6 +18,7 @@ import {
 	buildUniqueRowVerifier,
 } from './builtins';
 import { runExtensions } from './plugin';
+import { escapeHatches, isMarkedDangerous, tableFormArgs } from './verifiedDb';
 import {
 	ConfigRegistry,
 	DangerousInsertInput,
@@ -29,6 +31,7 @@ import {
 	PatchInput,
 	ReplaceInput,
 	ValidateVerifyConfig,
+	VerifiedCtx,
 	VerifyConfigInput,
 	VerifyRegistry,
 } from './types';
@@ -145,8 +148,11 @@ export const verifyConfig = <
 		return verifiedData;
 	};
 
+	type Writer = GenericDatabaseWriter<DataModel>;
+
 	const writeInsert = async (
 		ctx: MutationCtxForSchema<SD>,
+		writer: Writer,
 		tableName: string,
 		data: Record<string, unknown>,
 		onFail: OnFailCallback<any> | undefined,
@@ -164,11 +170,12 @@ export const verifyConfig = <
 			onFail,
 			dangerously,
 		);
-		return await ctx.db.insert(tableName as any, verifiedData as any);
+		return await writer.insert(tableName as any, verifiedData as any);
 	};
 
 	const writePatch = async (
 		ctx: MutationCtxForSchema<SD>,
+		writer: Writer,
 		tableName: string,
 		id: string,
 		data: Record<string, unknown>,
@@ -188,11 +195,12 @@ export const verifyConfig = <
 			onFail,
 			dangerously,
 		);
-		await ctx.db.patch(tableName as any, id as any, verifiedData as any);
+		await writer.patch(tableName as any, id as any, verifiedData as any);
 	};
 
 	const writeReplace = async (
 		ctx: MutationCtxForSchema<SD>,
+		writer: Writer,
 		tableName: string,
 		id: string,
 		data: Record<string, unknown>,
@@ -220,7 +228,7 @@ export const verifyConfig = <
 			onFail,
 			dangerously,
 		);
-		await ctx.db.replace(tableName as any, id as any, verifiedData as any);
+		await writer.replace(tableName as any, id as any, verifiedData as any);
 	};
 
 	/**
@@ -233,7 +241,7 @@ export const verifyConfig = <
 		data: InsertInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<GenericId<TN>> =>
-		(await writeInsert(ctx, tableName, data as any, options?.onFail, false)) as GenericId<TN>;
+		(await writeInsert(ctx, ctx.db, tableName, data as any, options?.onFail, false)) as GenericId<TN>;
 
 	/**
 	 * Patches a document. `frozen` and `managedByConfigOnly` columns can't be
@@ -247,7 +255,7 @@ export const verifyConfig = <
 		data: PatchInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
-		await writePatch(ctx, tableName, id, data as any, options?.onFail, false);
+		await writePatch(ctx, ctx.db, tableName, id, data as any, options?.onFail, false);
 	};
 
 	/**
@@ -261,7 +269,7 @@ export const verifyConfig = <
 		data: DangerousInsertInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<GenericId<TN>> =>
-		(await writeInsert(ctx, tableName, data as any, options?.onFail, true)) as GenericId<TN>;
+		(await writeInsert(ctx, ctx.db, tableName, data as any, options?.onFail, true)) as GenericId<TN>;
 
 	/**
 	 * Patches exactly what you pass, including `frozen` and `managedByConfigOnly`
@@ -276,7 +284,7 @@ export const verifyConfig = <
 		data: DangerousPatchInput<SD, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
-		await writePatch(ctx, tableName, id, data as any, options?.onFail, true);
+		await writePatch(ctx, ctx.db, tableName, id, data as any, options?.onFail, true);
 	};
 
 	/**
@@ -292,7 +300,7 @@ export const verifyConfig = <
 		data: ReplaceInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
-		await writeReplace(ctx, tableName, id, data as any, options?.onFail, false);
+		await writeReplace(ctx, ctx.db, tableName, id, data as any, options?.onFail, false);
 	};
 
 	/**
@@ -308,10 +316,83 @@ export const verifyConfig = <
 		data: DangerousReplaceInput<SD, VC, TN>,
 		options?: Options<TN>,
 	): Promise<void> => {
-		await writeReplace(ctx, tableName, id, data as any, options?.onFail, true);
+		await writeReplace(ctx, ctx.db, tableName, id, data as any, options?.onFail, true);
+	};
+
+	/**
+	 * Wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`
+	 * run the rules, typed like `insert()`, `patch()` and `replace()`. Use it in a
+	 * custom mutation: `customMutation(rawMutation, customCtx((ctx) => wrapDb(ctx)))`.
+	 * With convex-helpers Triggers, wrap convex-verify first:
+	 * `triggers.wrapDB(wrapDb(ctx))`, so writes made inside triggers are checked too.
+	 *
+	 * Writes always take the table name; Convex's old id-only forms are refused.
+	 * The escape hatches are `ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()`
+	 * and `ctx.dangerouslyReplace()`: they live on `ctx`, not `ctx.db`, because
+	 * db wrappers such as Triggers rebuild `ctx.db` with only Convex's methods.
+	 */
+	const wrapDb = <Ctx extends { db: GenericDatabaseWriter<DataModel> }>(
+		ctx: Ctx,
+	): VerifiedCtx<Ctx, SD, VC> => {
+		const inner = ctx.db;
+
+		const db = {
+			get: inner.get.bind(inner),
+			query: inner.query.bind(inner),
+			normalizeId: inner.normalizeId.bind(inner),
+			system: inner.system,
+			vars: inner.vars,
+			async insert(...args: unknown[]) {
+				const [tableName, value] = tableFormArgs('insert', args, 2);
+				return await writeInsert(
+					checksCtx,
+					inner,
+					tableName,
+					value as Record<string, unknown>,
+					undefined,
+					isMarkedDangerous(value),
+				);
+			},
+			async patch(...args: unknown[]) {
+				const [tableName, id, value] = tableFormArgs('patch', args, 3);
+				await writePatch(
+					checksCtx,
+					inner,
+					tableName,
+					id as string,
+					value as Record<string, unknown>,
+					undefined,
+					isMarkedDangerous(value),
+				);
+			},
+			async replace(...args: unknown[]) {
+				const [tableName, id, value] = tableFormArgs('replace', args, 3);
+				await writeReplace(
+					checksCtx,
+					inner,
+					tableName,
+					id as string,
+					value as Record<string, unknown>,
+					undefined,
+					isMarkedDangerous(value),
+				);
+			},
+			async delete(...args: unknown[]) {
+				const [tableName, id] = tableFormArgs('delete', args, 2);
+				assertIdInTable(checksCtx, tableName, id);
+				await inner.delete(tableName as any, id as any);
+			},
+		};
+
+		// Extensions and value functions see the verified db, so a write an
+		// extension makes is checked too.
+		const checksCtx = { ...ctx, db } as unknown as MutationCtxForSchema<SD>;
+
+		return { ...ctx, db, ...escapeHatches } as unknown as VerifiedCtx<Ctx, SD, VC>;
 	};
 
 	return {
+		wrapDb,
 		insert,
 		patch,
 		replace,

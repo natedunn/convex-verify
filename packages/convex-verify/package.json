@@ -45,6 +45,7 @@
 		"@edge-runtime/vm": "^5.0.0",
 		"@vitest/coverage-v8": "4.0.17",
 		"convex": "^1.51.2",
+		"convex-helpers": "^0.1.140",
 		"convex-test": "^0.0.76",
 		"tsup": "^8.5.1",
 		"typescript": "~5.6.3",

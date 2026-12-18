@@ -47,9 +47,10 @@ Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUM
 The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` is a demo app.
 
 - **`src/core/`** - Everything the package ships
-  - `verifyConfig.ts` - Main factory: returns `insert`, `patch`, `replace`, the three `dangerously*` methods, `verify`, `config`
+  - `verifyConfig.ts` - Main factory: returns `wrapDb`, `insert`, `patch`, `replace`, the three `dangerously*` methods, `verify`, `config`
   - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
   - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
+  - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the table-name check and the `ctx.dangerously*` escape hatches
   - `types.ts` - TypeScript types and type extraction helpers
 
 - **`src/utils/`** - Shared utilities
@@ -67,6 +68,8 @@ The test files in `src/core/` and `src/plugins/` test the built-ins through `ver
 Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. `replace` takes insert's input, fills values like insert, rewrites managed columns like patch, and carries frozen columns over from the stored doc (their `value` never runs again). Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
 
 Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch only the patched row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through.
+
+Verified db: `wrapDb(ctx)` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace }`. Its `db` runs the same pipeline as the helpers, writing through the original `ctx.db`; extensions and value functions get a ctx whose `db` is the verified one. Writes must name the table (id-only forms throw). The `ctx.dangerously*` methods call `this.db` (the outermost `ctx.db`, so Triggers still fire) with the value marked in a private WeakSet; the verified db lifts `managedByConfigOnly`/`frozen` only for marked values. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests; `convex-helpers` is a devDependency only.
 
 Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation: "insert" | "patch" | "replace", patchId?, schema, onFail?, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
 

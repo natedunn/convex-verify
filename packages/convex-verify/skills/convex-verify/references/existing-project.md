@@ -48,6 +48,8 @@ With no rules, `insert`, `patch` and `replace` behave like `ctx.db.insert`, `ctx
 | `ctx.db.patch(id, data)` or `ctx.db.patch("posts", id, data)` | `patch(ctx, "posts", id, data)` |
 | `ctx.db.replace(id, doc)` or `ctx.db.replace("posts", id, doc)` | `replace(ctx, "posts", id, doc)` |
 
+**Or wrap `ctx.db` instead.** If the app's mutations can come from a custom `mutation` (convex-helpers `customMutation`), set up `convex/functions.ts` as in the skill's "Verified `ctx.db`" section and change each file's `mutation` / `internalMutation` import to `./functions`. Every `ctx.db` write then goes through the rules, with no call sites to rewrite, except id-only calls (`ctx.db.patch(id, data)`), which must name the table. With the empty config nothing behaves differently yet. If the app already wraps its mutations (Triggers, row-level security), put `wrapDb` innermost: `triggers.wrapDB(wrapDb(ctx))`.
+
 The helpers need the whole mutation `ctx`, not only `ctx.db`, because value functions read `ctx.auth`. Change helper functions that take `db` to take `ctx: MutationCtx` (from `./_generated/server`).
 
 The helpers write through the `ctx.db` you pass in. A `ctx` whose `db` is wrapped still works the same way: one from `customMutation`, or one wrapped by convex-helpers Triggers.

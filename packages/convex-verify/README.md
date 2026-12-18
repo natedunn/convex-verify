@@ -4,7 +4,8 @@ Drop in and composable utilities for validating, transforming, and protecting wr
 
 ## Features
 
-- **Type-safe insert/patch** - Full TypeScript inference for your schema
+- **Type-safe writes** - Full TypeScript inference for your schema
+- **Verified `ctx.db`** - In a custom mutation, `ctx.db.insert/patch/replace` run the rules, with convex-helpers Triggers too
 - **Column rules** - Give columns a value, let only the config write them, or freeze them after insert
 - **Unique constraints** - Enforce unique rows and columns using your indexes
 - **Extensible** - Create your own validation and mutation extensions
@@ -20,6 +21,8 @@ bun add convex-verify
 **Peer Dependencies:**
 
 - `convex` >= 1.34.1 (tested with 1.34.1 and 1.51.2)
+
+For the [verified `ctx.db`](#verified-ctxdb) in custom mutations, also install [convex-helpers](https://www.npmjs.com/package/convex-helpers) (tested with 0.1.140). convex-verify doesn't import it.
 
 ## Using with AI agents
 
@@ -40,7 +43,7 @@ import { ConvexError } from "convex/values";
 
 import schema from "./schema";
 
-export const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(
+export const { wrapDb, insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(
 	schema,
 	{
 		columns: {
@@ -112,6 +115,101 @@ config.uniqueRow.posts; // typed configured options
 
 ---
 
+## Verified `ctx.db`
+
+`wrapDb(ctx)` returns the ctx with a `db` whose `insert`, `patch` and `replace` run the rules, typed like the helpers. Use it in a custom mutation, and every write in your handlers goes through convex-verify without importing anything:
+
+```ts
+// convex/functions.ts
+import { type CustomCtx, customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+import type { DataModel } from "./_generated/dataModel";
+import {
+	type MutationCtx as ConvexMutationCtx,
+	internalMutation as rawInternalMutation,
+	mutation as rawMutation,
+} from "./_generated/server";
+import { wrapDb } from "./verify";
+
+/** The ctx once convex-verify wraps the db. Triggers use it, so trigger handlers get it too. */
+type VerifiedCtx = ReturnType<typeof wrapDb<ConvexMutationCtx>>;
+
+export const triggers = new Triggers<DataModel, VerifiedCtx>();
+
+// convex-verify inside, Triggers outside: writes made inside triggers are checked too.
+const verified = customCtx((ctx: ConvexMutationCtx) => triggers.wrapDB(wrapDb(ctx)));
+
+export const mutation = customMutation(rawMutation, verified);
+export const internalMutation = customMutation(rawInternalMutation, verified);
+
+/** Use this in helper functions instead of MutationCtx from ./_generated/server. */
+export type MutationCtx = CustomCtx<typeof mutation>;
+```
+
+Then define mutations with `mutation` from `./functions`:
+
+```ts
+// convex/posts.ts
+import { v } from "convex/values";
+import { mutation } from "./functions";
+
+export const updatePost = mutation({
+	args: { id: v.id("posts"), title: v.string() },
+	handler: async (ctx, args) => {
+		// The rules run here: updatedAt is written again, authorId can't be passed.
+		await ctx.db.patch("posts", args.id, { title: args.title });
+	},
+});
+
+export const transferPost = mutation({
+	args: { id: v.id("posts"), authorId: v.id("users") },
+	handler: async (ctx, args) => {
+		// Check that the caller may do this first: convex-verify doesn't check who may write.
+		// eslint-disable-next-line no-restricted-properties -- an admin moves a post to another author on purpose
+		await ctx.dangerouslyPatch("posts", args.id, { authorId: args.authorId });
+	},
+});
+```
+
+- **Writes take the table name.** `ctx.db.patch("posts", id, value)`; the old id-only forms are refused. `ctx.db.delete` checks that the id belongs to the named table.
+- **The escape hatches are on `ctx`:** `ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()`. They aren't on `ctx.db`, because db wrappers such as Triggers rebuild `ctx.db` with only Convex's methods. They write through `ctx.db`, so Triggers see them. Call them as methods of `ctx`, not destructured.
+- **Order with Triggers:** convex-verify inside, Triggers outside (`triggers.wrapDB(wrapDb(ctx))`), as above. Writes made in trigger handlers are checked too, and trigger handlers get the verified types.
+- **Helper functions** take `MutationCtx` from `./functions`. A helper typed with Convex's own `MutationCtx` still accepts the verified ctx, but inside it TypeScript checks writes as Convex's; the rules still run.
+- **Extensions** get a ctx whose `db` is the verified one, so a write an extension makes is checked too. It doesn't go through Triggers.
+- **`onFail`** isn't available on `ctx.db`; catch the `ConvexError` instead.
+- **Without convex-helpers,** wrap the ctx yourself: `const verifiedCtx = wrapDb(ctx)` at the top of a handler.
+- **A raw `mutation` from `./_generated/server` skips the rules,** like a direct `ctx.db` call. These ESLint rules keep mutations on the verified ctx, and make each escape hatch carry a reason:
+
+```js
+// eslint.config.js (with typescript-eslint)
+{
+	files: ["convex/**/*.ts"],
+	ignores: ["convex/_generated/**", "convex/functions.ts"],
+	rules: {
+		// Mutations and helpers use the verified ctx from ./functions.
+		"no-restricted-imports": ["error", {
+			patterns: [{
+				group: ["**/_generated/server"],
+				importNames: ["mutation", "internalMutation", "MutationCtx"],
+				message: "Import mutation, internalMutation and MutationCtx from convex/functions.ts: their ctx.db runs convex-verify.",
+			}],
+		}],
+		// Each escape hatch needs a disable comment that says why.
+		"no-restricted-properties": ["error",
+			...["dangerouslyInsert", "dangerouslyPatch", "dangerouslyReplace"].map((property) => ({
+				object: "ctx",
+				property,
+				message: "Escape hatch: it skips managedByConfigOnly and frozen. Add an eslint-disable comment with the reason.",
+			})),
+		],
+	},
+}
+```
+
+The `insert`, `patch` and `replace` helpers below run the same rules, for code that can't use a custom mutation.
+
+---
+
 ## API Reference
 
 ### `verifyConfig(schema, config)`
@@ -119,7 +217,7 @@ config.uniqueRow.posts; // typed configured options
 Main configuration function. It accepts inline schema-aware config and returns typed mutation helpers plus a direct `verify` registry.
 
 ```ts
-const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(schema, {
+const { wrapDb, insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace, verify, config } = verifyConfig(schema, {
   columns?: {
     posts?: { status?: { value: "draft" }; authorId?: { frozen: true } };
   },
@@ -137,6 +235,7 @@ const { insert, patch, replace, dangerouslyInsert, dangerouslyPatch, dangerously
 
 | Function/Value      | Description                                                                       |
 | ------------------- | --------------------------------------------------------------------------------- |
+| `wrapDb`            | Wraps a mutation ctx so `ctx.db` runs the rules (see [Verified `ctx.db`](#verified-ctxdb)) |
 | `insert`            | Insert with column rules applied, then extensions and uniqueness checks           |
 | `patch`             | Patch with column rules applied, then extensions and uniqueness checks            |
 | `replace`           | Replace a whole document, like `ctx.db.replace`; frozen columns keep their value  |

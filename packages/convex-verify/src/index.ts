@@ -49,6 +49,9 @@ export type {
 	DangerousPatchInput,
 	ReplaceInput,
 	DangerousReplaceInput,
+	VerifiedCtx,
+	VerifiedDatabaseWriter,
+	VerifiedEscapeHatches,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
 	// Direct verify types
