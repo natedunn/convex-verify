@@ -4,25 +4,41 @@
  *
  * The escape hatches write through `this.db`, the outermost `ctx.db`, so db
  * wrappers around convex-verify (convex-helpers Triggers) still see the write.
- * They mark the value they pass in a private WeakSet; the verified db reads
- * the mark and lifts `managedByConfigOnly` and `frozen` for that one write.
- * Nothing else can add a mark. A wrapper that copies the value drops the mark,
- * and the write then fails with COLUMN_RULE_ERROR instead of skipping a rule.
+ * They pass a copy of the value, marked in a private WeakSet; the verified db
+ * reads the mark. By default the mark lifts `managedByConfigOnly` and `frozen`
+ * for that one write. With `{ skipAllRules: true }` it writes the value
+ * straight through, with no rules, extensions or uniqueness checks. Nothing
+ * else can add a mark. A wrapper that copies the value drops the mark, and
+ * the write then goes through the rules instead of skipping them.
  */
 
-const dangerousValues = new WeakSet<object>();
+import type { DangerousWriteOptions } from './types';
 
-const markDangerous = (value: unknown): Record<string, unknown> => {
+const dangerousValues = new WeakSet<object>();
+const skipAllRulesValues = new WeakSet<object>();
+
+const markedCopy = (value: unknown, marks: WeakSet<object>): Record<string, unknown> => {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
 		throw new TypeError('convex-verify: the value to write must be an object.');
 	}
 	const marked = { ...(value as Record<string, unknown>) };
-	dangerousValues.add(marked);
+	marks.add(marked);
 	return marked;
 };
 
 export const isMarkedDangerous = (value: unknown): boolean =>
 	typeof value === 'object' && value !== null && dangerousValues.has(value);
+
+export const isMarkedSkipAllRules = (value: unknown): boolean =>
+	typeof value === 'object' && value !== null && skipAllRulesValues.has(value);
+
+const marked = (value: unknown, options: unknown) =>
+	markedCopy(
+		value,
+		(options as Partial<DangerousWriteOptions> | undefined)?.skipAllRules === true
+			? skipAllRulesValues
+			: dangerousValues,
+	);
 
 const examples = {
 	insert: 'ctx.db.insert("posts", value)',
@@ -70,17 +86,24 @@ const dbOf = (self: unknown, method: string): CtxWithDb['db'] => {
 
 /**
  * Added to the ctx `wrapDb` returns. Each writes exactly what you pass,
- * through `ctx.db`, with `managedByConfigOnly` and `frozen` lifted for that
- * write. Extensions and uniqueness checks still run.
+ * through `ctx.db`. By default `managedByConfigOnly` and `frozen` are lifted
+ * for that write, and extensions and uniqueness checks still run. With
+ * `{ skipAllRules: true }`, convex-verify is skipped entirely.
  */
 export const escapeHatches = {
-	dangerouslyInsert(this: unknown, tableName: string, value: unknown) {
-		return dbOf(this, 'dangerouslyInsert').insert(tableName, markDangerous(value));
+	dangerouslyInsert(this: unknown, tableName: string, value: unknown, options?: unknown) {
+		return dbOf(this, 'dangerouslyInsert').insert(tableName, marked(value, options));
 	},
-	dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'dangerouslyPatch').patch(tableName, id, markDangerous(value));
+	dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown, options?: unknown) {
+		return dbOf(this, 'dangerouslyPatch').patch(tableName, id, marked(value, options));
 	},
-	dangerouslyReplace(this: unknown, tableName: string, id: unknown, value: unknown) {
-		return dbOf(this, 'dangerouslyReplace').replace(tableName, id, markDangerous(value));
+	dangerouslyReplace(
+		this: unknown,
+		tableName: string,
+		id: unknown,
+		value: unknown,
+		options?: unknown,
+	) {
+		return dbOf(this, 'dangerouslyReplace').replace(tableName, id, marked(value, options));
 	},
 };

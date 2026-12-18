@@ -49,7 +49,7 @@ export const normalizeSlugs = createExtension(schema, (input) => {
 	return input.data;
 });
 
-export const { insert, patch, dangerouslyInsert, dangerouslyPatch, verify } = verifyConfig(
+export const { wrapDb, verify } = verifyConfig(
 	schema,
 	{
 		extensions: [normalizeEmail, normalizeSlugs],

@@ -9,7 +9,7 @@ import {
 } from "convex/server";
 import { GenericId } from "convex/values";
 
-import { DMGeneric, OnFailCallback } from "./types";
+import { DMGeneric } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -23,7 +23,6 @@ export type InsertExtensionContext<
 	ctx: MutationCtx<DM>;
 	tableName: TN;
 	operation: "insert";
-	onFail?: OnFailCallback<any>;
 	schema: S;
 	patchId?: undefined;
 };
@@ -37,7 +36,6 @@ export type PatchExtensionContext<
 	tableName: TN;
 	operation: "patch";
 	patchId: GenericId<TN>;
-	onFail?: OnFailCallback<any>;
 	schema: S;
 };
 
@@ -55,7 +53,6 @@ export type ReplaceExtensionContext<
 	tableName: TN;
 	operation: "replace";
 	patchId: GenericId<TN>;
-	onFail?: OnFailCallback<any>;
 	schema: S;
 };
 

@@ -27,9 +27,11 @@ export type {
 	MakeOptional,
 	// Base types
 	BaseConfigReturn,
-	// OnFail types
-	OnFailArgs,
-	OnFailCallback,
+	// Uniqueness error data
+	UniqueColumnConflict,
+	UniqueRowConflict,
+	UniqueColumnErrorData,
+	UniqueRowErrorData,
 	// Config data types
 	DMGeneric,
 	DataModelForSchema,
@@ -69,6 +71,7 @@ export type {
 	VerifiedCtx,
 	VerifiedDatabaseWriter,
 	VerifiedEscapeHatches,
+	DangerousWriteOptions,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
 	VerifyInsertInput,

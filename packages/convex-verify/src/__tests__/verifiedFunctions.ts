@@ -81,6 +81,12 @@ export const moveOrgOnPurpose = mutation({
 	handler: (ctx, args) => ctx.dangerouslyPatch("posts", args.id, { orgId: args.orgId }),
 });
 
+export const importPostSkippingAllRules = mutation({
+	args: { title: v.string(), slug: v.string(), orgId: v.string(), updatedAt: v.number() },
+	handler: (ctx, args) =>
+		ctx.dangerouslyInsert("posts", { ...args, authorId: "author-1" }, { skipAllRules: true }),
+});
+
 export const replacePost = mutation({
 	args: { id: v.id("posts"), title: v.string(), slug: v.string() },
 	handler: (ctx, args) =>

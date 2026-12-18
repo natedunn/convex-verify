@@ -19,17 +19,17 @@ const errorOf = (promise: Promise<unknown>) =>
 describe("columns: value", () => {
 	it("fills a column the caller left out, and the caller's own value wins", async () => {
 		const t = setup();
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { status: { value: "draft" }, views: { value: 0 } } },
 		});
 
 		await t.run(async (ctx) => {
-			const filled = await ctx.db.get("posts", await insert(ctx, "posts", post));
+			const filled = await ctx.db.get("posts", await wrapDb(ctx).db.insert("posts", post));
 			expect(filled).toMatchObject({ status: "draft", views: 0 });
 
 			const own = await ctx.db.get(
 				"posts",
-				await insert(ctx, "posts", { ...post, slug: "own", status: "published", views: 7 }),
+				await wrapDb(ctx).db.insert("posts", { ...post, slug: "own", status: "published", views: 7 }),
 			);
 			expect(own).toMatchObject({ status: "published", views: 7 });
 		});
@@ -38,7 +38,7 @@ describe("columns: value", () => {
 	it("calls a value function with auth and a read-only db, only when it's needed", async () => {
 		const t = setup();
 		let calls = 0;
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: {
 				posts: {
 					content: {
@@ -54,17 +54,17 @@ describe("columns: value", () => {
 		});
 
 		await t.withIdentity({ subject: "user_1" }).run(async (ctx) => {
-			const first = await ctx.db.get("posts", await insert(ctx, "posts", post));
+			const first = await ctx.db.get("posts", await wrapDb(ctx).db.insert("posts", post));
 			expect(first?.content).toBe("user_1 wrote post #1");
 
-			await insert(ctx, "posts", { ...post, slug: "given", content: "my own" });
+			await wrapDb(ctx).db.insert("posts", { ...post, slug: "given", content: "my own" });
 			expect(calls).toBe(1);
 		});
 	});
 
 	it("gives value functions a db that can't write, even from untyped code", async () => {
 		const t = setup();
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: {
 				posts: {
 					content: {
@@ -78,7 +78,7 @@ describe("columns: value", () => {
 		});
 
 		await t.run(async (ctx) => {
-			await expect(insert(ctx, "posts", post)).rejects.toThrow();
+			await expect(wrapDb(ctx).db.insert("posts", post)).rejects.toThrow();
 			expect(await ctx.db.query("users").collect()).toEqual([]);
 			expect(await ctx.db.query("posts").collect()).toEqual([]);
 		});
@@ -86,25 +86,25 @@ describe("columns: value", () => {
 
 	it("never applies a plain value on patch: values fill documents, not changes", async () => {
 		const t = setup();
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { status: { value: "draft" } } },
 		});
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", { ...post, status: "published" });
-			await patch(ctx, "posts", id, { title: "Renamed" });
+			const id = await wrapDb(ctx).db.insert("posts", { ...post, status: "published" });
+			await wrapDb(ctx).db.patch("posts", id, { title: "Renamed" });
 			expect((await ctx.db.get("posts", id))?.status).toBe("published");
 		});
 	});
 
 	it("only applies to the table it's configured on", async () => {
 		const t = setup();
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { status: { value: "draft" } } },
 		});
 
 		await t.run(async (ctx) => {
-			const userId = await insert(ctx, "users", { email: "a@b.c", username: "a" });
+			const userId = await wrapDb(ctx).db.insert("users", { email: "a@b.c", username: "a" });
 			expect((await ctx.db.get("users", userId))?.status).toBeUndefined();
 		});
 	});
@@ -128,10 +128,10 @@ describe("columns: managedByConfigOnly", () => {
 
 	it("is always written from its value on insert", async () => {
 		const t = setup();
-		const { insert } = config();
+		const { wrapDb } = config();
 
 		await t.withIdentity({ subject: "user_1" }).run(async (ctx) => {
-			const doc = await ctx.db.get("posts", await insert(ctx, "posts", postWithoutAuthor));
+			const doc = await ctx.db.get("posts", await wrapDb(ctx).db.insert("posts", postWithoutAuthor));
 			expect(doc?.authorId).toBe("user_1");
 			expect(typeof doc?.updatedAt).toBe("number");
 		});
@@ -139,15 +139,15 @@ describe("columns: managedByConfigOnly", () => {
 
 	it("can't be passed on insert, and the error names the escape hatch", async () => {
 		const t = setup();
-		const { insert } = config();
+		const { wrapDb } = config();
 
 		await t.run(async (ctx) => {
-			const error = await errorOf(insert(ctx, "posts", { ...post } as any));
+			const error = await errorOf(wrapDb(ctx).db.insert("posts", { ...post } as any));
 			expect(error).toEqual({
 				code: "COLUMN_RULE_ERROR",
 				column: "authorId",
 				message:
-					'"authorId" is managedByConfigOnly: only the config writes it, so the caller can\'t pass it. Use dangerouslyInsert() to set it.',
+					'"authorId" is managedByConfigOnly: only the config writes it, so the caller can\'t pass it. Use ctx.dangerouslyInsert() to set it.',
 			});
 			expect(await ctx.db.query("posts").collect()).toEqual([]);
 		});
@@ -155,13 +155,13 @@ describe("columns: managedByConfigOnly", () => {
 
 	it("is written again on every patch, unless it's frozen", async () => {
 		const t = setup();
-		const { insert, patch } = config();
+		const { wrapDb } = config();
 
 		await t.withIdentity({ subject: "user_1" }).run(async (ctx) => {
-			const id = await insert(ctx, "posts", postWithoutAuthor);
+			const id = await wrapDb(ctx).db.insert("posts", postWithoutAuthor);
 			await ctx.db.patch("posts", id, { updatedAt: 0 });
 
-			await patch(ctx, "posts", id, { title: "Renamed" });
+			await wrapDb(ctx).db.patch("posts", id, { title: "Renamed" });
 			const doc = await ctx.db.get("posts", id);
 			expect(doc?.updatedAt).toBeGreaterThan(0);
 			expect(doc?.authorId).toBe("user_1");
@@ -170,13 +170,13 @@ describe("columns: managedByConfigOnly", () => {
 
 	it("can't be passed on patch", async () => {
 		const t = setup();
-		const { insert, patch } = config();
+		const { wrapDb } = config();
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", postWithoutAuthor);
-			const error = await errorOf(patch(ctx, "posts", id, { updatedAt: 1 } as any));
+			const id = await wrapDb(ctx).db.insert("posts", postWithoutAuthor);
+			const error = await errorOf(wrapDb(ctx).db.patch("posts", id, { updatedAt: 1 } as any));
 			expect(error?.message).toBe(
-				'"updatedAt" is managedByConfigOnly: only the config writes it, so the caller can\'t pass it. Use dangerouslyPatch() to set it.',
+				'"updatedAt" is managedByConfigOnly: only the config writes it, so the caller can\'t pass it. Use ctx.dangerouslyPatch() to set it.',
 			);
 		});
 	});
@@ -185,19 +185,19 @@ describe("columns: managedByConfigOnly", () => {
 describe("columns: frozen", () => {
 	it("can be set on insert but not changed by a patch, not even removed", async () => {
 		const t = setup();
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { orgId: { frozen: true } } },
 		});
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", { ...post, orgId: "org_1" });
+			const id = await wrapDb(ctx).db.insert("posts", { ...post, orgId: "org_1" });
 
 			for (const change of [{ orgId: "org_2" }, { orgId: undefined }]) {
-				const error = await errorOf(patch(ctx, "posts", id, change as any));
+				const error = await errorOf(wrapDb(ctx).db.patch("posts", id, change as any));
 				expect(error).toEqual({
 					code: "COLUMN_RULE_ERROR",
 					column: "orgId",
-					message: `"orgId" is frozen: it can't change after insert. Use dangerouslyPatch() to change it.`,
+					message: `"orgId" is frozen: it can't change after insert. Use ctx.dangerouslyPatch() to change it.`,
 				});
 			}
 			expect((await ctx.db.get("posts", id))?.orgId).toBe("org_1");
@@ -206,14 +206,14 @@ describe("columns: frozen", () => {
 
 	it("with a value: filled at insert, then fixed", async () => {
 		const t = setup();
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { status: { value: "private", frozen: true } } },
 		});
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", post);
+			const id = await wrapDb(ctx).db.insert("posts", post);
 			expect((await ctx.db.get("posts", id))?.status).toBe("private");
-			expect(await errorOf(patch(ctx, "posts", id, { status: "public" } as any))).toMatchObject({
+			expect(await errorOf(wrapDb(ctx).db.patch("posts", id, { status: "public" } as any))).toMatchObject({
 				column: "status",
 			});
 		});
@@ -226,16 +226,16 @@ describe("columns: frozen", () => {
 				? { ...input.data, orgId: "org_from_extension" }
 				: input.data,
 		);
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			columns: { posts: { orgId: { frozen: true } } },
 			extensions: [setsOrg],
 		});
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", { ...post, orgId: "org_1" });
-			const error = await errorOf(patch(ctx, "posts", id, { title: "Renamed" }));
+			const id = await wrapDb(ctx).db.insert("posts", { ...post, orgId: "org_1" });
+			const error = await errorOf(wrapDb(ctx).db.patch("posts", id, { title: "Renamed" }));
 			expect(error?.message).toBe(
-				`"orgId" is frozen: it can't change after insert, but an extension set it during a patch. Use dangerouslyPatch() to change it.`,
+				`"orgId" is frozen: it can't change after insert, but an extension set it during a patch. Use ctx.dangerouslyPatch() to change it.`,
 			);
 			expect((await ctx.db.get("posts", id))?.title).toBe("Hello");
 		});
@@ -257,10 +257,10 @@ describe("columns: dangerouslyInsert and dangerouslyPatch", () => {
 
 	it("dangerouslyInsert writes managed columns you pass, and fills the ones you leave out", async () => {
 		const t = setup();
-		const { dangerouslyInsert } = config();
+		const { wrapDb } = config();
 
 		await t.run(async (ctx) => {
-			const id = await dangerouslyInsert(ctx, "posts", { ...post, authorId: "imported_author" });
+			const id = await wrapDb(ctx).dangerouslyInsert("posts", { ...post, authorId: "imported_author" });
 			expect(await ctx.db.get("posts", id)).toMatchObject({
 				authorId: "imported_author",
 				updatedAt: 1000,
@@ -270,14 +270,14 @@ describe("columns: dangerouslyInsert and dangerouslyPatch", () => {
 
 	it("dangerouslyPatch changes frozen and managed columns, and still runs uniqueness checks", async () => {
 		const t = setup();
-		const { insert, dangerouslyPatch } = config();
+		const { wrapDb } = config();
 		const { authorId: _, ...postWithoutAuthor } = post;
 
 		await t.run(async (ctx) => {
-			const id = await insert(ctx, "posts", { ...postWithoutAuthor, orgId: "org_1" });
-			await insert(ctx, "posts", { ...postWithoutAuthor, slug: "taken" });
+			const id = await wrapDb(ctx).db.insert("posts", { ...postWithoutAuthor, orgId: "org_1" });
+			await wrapDb(ctx).db.insert("posts", { ...postWithoutAuthor, slug: "taken" });
 
-			await dangerouslyPatch(ctx, "posts", id, { orgId: "org_2", authorId: "fixed_author", updatedAt: 5 });
+			await wrapDb(ctx).dangerouslyPatch("posts", id, { orgId: "org_2", authorId: "fixed_author", updatedAt: 5 });
 			expect(await ctx.db.get("posts", id)).toMatchObject({
 				orgId: "org_2",
 				authorId: "fixed_author",
@@ -285,10 +285,10 @@ describe("columns: dangerouslyInsert and dangerouslyPatch", () => {
 			});
 
 			// A managed column you leave out is still written from its value.
-			await dangerouslyPatch(ctx, "posts", id, { title: "Renamed" });
+			await wrapDb(ctx).dangerouslyPatch("posts", id, { title: "Renamed" });
 			expect((await ctx.db.get("posts", id))?.updatedAt).toBe(1000);
 
-			const conflict = await errorOf(dangerouslyPatch(ctx, "posts", id, { slug: "taken" }));
+			const conflict = await errorOf(wrapDb(ctx).dangerouslyPatch("posts", id, { slug: "taken" }));
 			expect(conflict?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
 		});
 	});
