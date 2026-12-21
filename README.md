@@ -230,7 +230,7 @@ const { wrapDb, verify, config } = verifyConfig(schema, {
 | Function/Value | Description                                                                   |
 | -------------- | ----------------------------------------------------------------------------- |
 | `wrapDb`       | Wraps a mutation ctx so `ctx.db` runs the rules (see [The verified ctx](#the-verified-ctx)) |
-| `verify`       | Built-in verifier functions for configured features only                      |
+| `verify`       | Direct verifier functions for the configured rules, plus `findViolations` (see [Finding existing duplicates](#finding-existing-duplicates)) |
 | `config`       | Passive typed snapshot of the built-in config that was passed in              |
 
 ---
@@ -422,6 +422,144 @@ Direct uniqueness verifier calls may use partial data. Only configured unique fi
 
 ---
 
+## Finding existing duplicates
+
+A uniqueness rule only checks new writes. Rows that were duplicates before you added the rule stay in the table. An insert of a duplicated value is refused, and so is a patch that touches an indexed field of a duplicated row, until you resolve it.
+
+`verify.findViolations(ctx, table, index, paginationOpts)` lists them. It reads the index in order and compares each row with the one before, so it needs no lookup per row, only one per page. You can run it before you turn a rule on:
+
+```ts
+// convex/audit.ts
+import { paginationOptsValidator } from "convex/server";
+import { internalQuery } from "./_generated/server";
+import { verify } from "./verify";
+
+export const emailDuplicates = internalQuery({
+	args: { paginationOpts: paginationOptsValidator },
+	handler: (ctx, { paginationOpts }) =>
+		verify.findViolations(ctx, "users", "by_email", paginationOpts),
+});
+```
+
+It returns Convex's own pagination result. Each item in `page` is a row whose values equal an older row's:
+
+```ts
+{ id: "k57…", existingId: "k12…", values: { email: "sam@example.com" } }
+```
+
+`existingId` is the oldest row with those values, so a value held by three rows gives two violations that point at the same row, even when they land on different pages.
+
+### Only audit an index that's meant to be unique
+
+`findViolations` accepts any index you defined on the table, because the rule may not exist yet. TypeScript refuses unknown indexes and Convex's built-in ones, but it can't know which values are meant to be unique. On an index like `by_status`, almost every row counts as a violation. Audit only the indexes you have in `uniqueColumn` or `uniqueRow`, or are about to add there.
+
+### Auditing the whole table
+
+This action pages through the index and stops once it has at least 100 violations, so the wrong index can't produce an endless list:
+
+```ts
+// convex/audit.ts
+import { internal } from "./_generated/api";
+import { internalAction } from "./_generated/server";
+import type { FindViolationsResult, UniqueViolation } from "convex-verify";
+
+// npx convex run audit:auditEmails
+export const auditEmails = internalAction({
+	args: {},
+	handler: async (ctx): Promise<{ violations: UniqueViolation<"users">[]; checkedAll: boolean }> => {
+		const violations: UniqueViolation<"users">[] = [];
+		let cursor: string | null = null;
+		let numItems = 1000;
+		for (;;) {
+			const result: FindViolationsResult<"users"> = await ctx.runQuery(
+				internal.audit.emailDuplicates,
+				{ paginationOpts: { cursor, numItems } },
+			);
+			// Convex read too much data to finish this page: read it again, smaller.
+			if (result.pageStatus === "SplitRequired" && numItems > 1) {
+				numItems = Math.ceil(numItems / 2);
+				continue;
+			}
+			violations.push(...result.page);
+			// Stop early: a long list usually means this index isn't meant to be unique.
+			if (result.isDone || violations.length >= 100) {
+				return { violations, checkedAll: result.isDone };
+			}
+			cursor = result.continueCursor;
+		}
+	},
+});
+```
+
+When `checkedAll` is `false`, there may be more: resolve these and run it again.
+
+### Showing duplicates in an admin UI
+
+The result works with Convex's `usePaginatedQuery`. The hook needs a public query, and the results contain real values such as emails, so check who's asking first:
+
+```ts
+// convex/admin.ts
+import { paginationOptsValidator } from "convex/server";
+import { query } from "./_generated/server";
+import { requireAdmin } from "./auth"; // your app's own check
+import { verify } from "./verify";
+
+export const emailDuplicates = query({
+	args: { paginationOpts: paginationOptsValidator },
+	handler: async (ctx, { paginationOpts }) => {
+		await requireAdmin(ctx);
+		return await verify.findViolations(ctx, "users", "by_email", paginationOpts);
+	},
+});
+```
+
+`numItems` is how many rows to check, so a page can be empty while later pages have duplicates. Only say there are none once `status` is `"Exhausted"`:
+
+```tsx
+import { usePaginatedQuery } from "convex/react";
+import { useEffect } from "react";
+import { api } from "../convex/_generated/api";
+
+export function EmailDuplicates() {
+	const { results, status, loadMore } = usePaginatedQuery(
+		api.admin.emailDuplicates,
+		{},
+		{ initialNumItems: 100 },
+	);
+
+	// Keep checking until something turns up or every row is checked.
+	useEffect(() => {
+		if (results.length === 0 && status === "CanLoadMore") loadMore(100);
+	}, [results.length, status, loadMore]);
+
+	if (results.length === 0) {
+		return <p>{status === "Exhausted" ? "No duplicates found" : "Checking…"}</p>;
+	}
+	return (
+		<>
+			<ul>
+				{results.map((row) => (
+					<li key={row.id}>
+						{String(row.values.email)}: {row.id} repeats {row.existingId}
+					</li>
+				))}
+			</ul>
+			{status === "CanLoadMore" && <button onClick={() => loadMore(100)}>Check more</button>}
+		</>
+	);
+}
+```
+
+### Good to know
+
+- **Missing and `null` values** are skipped, like the rule. Pass `{ ...paginationOpts, queryExistingWithNullish: true }` to compare them. The default follows the index's `uniqueRow` entry, so the audit matches the rule.
+- **It only reports.** Fix what it finds with a migration, after deciding how: merge the rows, rename one, or archive one.
+- **One call per Convex function.** It calls Convex's `.paginate()`, which Convex allows once per query or mutation.
+- **`pageStatus: "SplitRequired"` means the page may be incomplete**, because Convex read too much data. `usePaginatedQuery` handles it. In your own loop, read the page again with a smaller `numItems`, as the action above does.
+- **It compares stored values.** If you add a normalizing extension (lowercase, trim), normalize the existing rows first, or `A@x.com` and `a@x.com` won't be reported.
+
+---
+
 ## Bulk writes
 
 There's no `insertMany`. A loop over `ctx.db.insert` in one mutation already does what it would:
@@ -523,7 +661,7 @@ Uniqueness fixes that can refuse writes that 1.x allowed:
 - **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
 - **A patch with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document. Direct `verify.uniqueRow` / `verify.uniqueColumn` calls check the id too.
 
-Before upgrading, check for existing duplicates on every unique field. The upgrade guide has a query that finds them.
+Check every unique field for existing duplicates with [`verify.findViolations`](#finding-existing-duplicates), and resolve them.
 
 The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig`, `uniqueColumnConfig`) are gone. Pass plain objects instead.
 

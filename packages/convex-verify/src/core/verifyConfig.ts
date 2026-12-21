@@ -10,6 +10,7 @@ import {
 	buildUniqueColumnVerifier,
 	buildUniqueRowVerifier,
 } from './builtins';
+import { buildFindViolations } from './findViolations';
 import { runExtensions } from './plugin';
 import { escapeHatches, isMarkedDangerous, isMarkedSkipAllRules, tableFormArgs } from './verifiedDb';
 import {
@@ -65,6 +66,7 @@ export const verifyConfig = <
 		...(builtins.columns ? { columns: builtins.columns.verify } : {}),
 		...(builtins.uniqueRow ? { uniqueRow: builtins.uniqueRow.verify } : {}),
 		...(builtins.uniqueColumn ? { uniqueColumn: builtins.uniqueColumn.verify } : {}),
+		findViolations: buildFindViolations(_schema, configs.uniqueRow as any),
 	} as VerifyRegistry<SD, VC>;
 
 	const config = {

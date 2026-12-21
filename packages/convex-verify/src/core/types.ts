@@ -16,6 +16,7 @@ import {
 } from 'convex/server';
 import { GenericId } from 'convex/values';
 
+import type { FindViolationsFn } from './findViolations';
 import type { ExtensionInput, ExtensionInputForSchema, ExtensionRecord } from './plugin';
 
 // =============================================================================
@@ -799,9 +800,22 @@ export type VerifyFnForKey<
 export type VerifyRegistry<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
-> = Prettify<{
-	[K in BuiltinConfigKey as HasKey<VC, K> extends true ? K : never]: VerifyFnForKey<S, VC, K>;
-}>;
+> = Prettify<
+	{
+		[K in BuiltinConfigKey as HasKey<VC, K> extends true ? K : never]: VerifyFnForKey<S, VC, K>;
+	} & {
+		/**
+		 * Lists rows that already break uniqueness on an index: every row whose
+		 * index values equal an older row's. Read-only, and paginated like
+		 * Convex's `.paginate()`, so call it once per Convex function.
+		 *
+		 * Only pass an index whose values are meant to be unique. Any index of the
+		 * table is accepted, so you can audit before you add the rule, but on one
+		 * like `by_status` almost every row is reported.
+		 */
+		findViolations: FindViolationsFn<S>;
+	}
+>;
 
 export type ConfigRegistry<VC> = Prettify<{
 	[K in BuiltinConfigKey as HasKey<VC, K> extends true ? K : never]: K extends keyof VC ? VC[K] : never;
