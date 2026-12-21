@@ -112,6 +112,7 @@ export const { wrapDb } = verifyConfig(schema, {
 Notes:
 
 - Value functions can be inline (`value: async (ctx) => ...`, where `ctx` is typed for you) or named. Type a named one's `ctx` as `ColumnValueCtx` when it only uses `auth`, and as `ColumnValueCtx<DataModel>` when it reads tables.
+- If a list needs a column of another table (the author's name on a post), or deleting a row should delete or keep what points at it, add a link: see [SKILL.md](../SKILL.md#links).
 - A Convex file can export plain functions like these: only exports wrapped in `query`, `mutation` or `action` become API functions.
 
 ## 5. `convex/functions.ts`: wrap `ctx.db` once

@@ -45,3 +45,6 @@ jobs:
 
       - name: Build package
         run: pnpm build
+
+      - name: Type speed on big schemas
+        run: pnpm --filter convex-verify benchmark:types --check

@@ -1,7 +1,6 @@
 /**
  * Convex functions for the verified-db tests: a custom mutation whose ctx.db
- * runs the rules, wrapped by convex-helpers Triggers (convex-verify inside,
- * Triggers outside), as the README sets it up.
+ * runs the rules, with convex-helpers Triggers, as the README sets it up.
  */
 import { type CustomCtx, customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { Triggers } from "convex-helpers/server/triggers";
@@ -51,7 +50,7 @@ triggers.register("posts", async (ctx, change) => {
 
 const mutation = customMutation(
 	rawMutation,
-	customCtx((ctx) => triggers.wrapDB(wrapDb(ctx))),
+	customCtx((ctx) => wrapDb(ctx, { triggers })),
 );
 
 /** Helper functions take this instead of Convex's MutationCtx. */

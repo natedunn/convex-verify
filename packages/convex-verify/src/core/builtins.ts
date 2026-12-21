@@ -254,7 +254,7 @@ export const assertFrozenColumnsUnchanged = (
 };
 
 /** Deep equality for Convex values: primitives, bigint, bytes, arrays and objects. */
-const sameConvexValue = (a: unknown, b: unknown): boolean => {
+export const sameConvexValue = (a: unknown, b: unknown): boolean => {
 	if (Object.is(a, b)) {
 		return true;
 	}

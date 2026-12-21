@@ -27,6 +27,10 @@ export type {
 	UniqueViolation,
 } from './findViolations';
 
+export type { LinkErrorCode, LinkErrorData } from './links';
+export type { BrokenLink, StaleCopy } from './linkAudits';
+export type { CopyKeysForTable, LinkedTables } from './linkTypes';
+
 // All types
 export type {
 	// Utility types
@@ -81,6 +85,8 @@ export type {
 	DangerousWriteOptions,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
+	CopyColumnBlocked,
+	TriggersLike,
 	VerifyInsertInput,
 	VerifyPatchInput,
 	ColumnsVerifyFn,
