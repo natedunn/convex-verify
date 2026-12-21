@@ -1,14 +1,20 @@
-import {
+import type {
 	DataModelFromSchemaDefinition,
 	GenericDatabaseReader,
 	GenericSchema,
+	PaginationOptions,
+	PaginationResult,
 	SchemaDefinition,
 	TableNamesInDataModel,
 } from 'convex/server';
-import { convexToJson, GenericId, Value } from 'convex/values';
+import { convexToJson, type GenericId, type Value } from 'convex/values';
 
 import { getTableIndexes, readFieldPath } from '../utils/helpers';
-import { normalizeIndexConfigEntry, UniqueRowConfigOptions, UserIndexName } from './types';
+import {
+	normalizeIndexConfigEntry,
+	type UniqueRowConfigOptions,
+	type UserIndexName,
+} from './types';
 
 /** A row that has the same index values as an older row. */
 export type UniqueViolation<TN extends string = string> = {
@@ -20,11 +26,11 @@ export type UniqueViolation<TN extends string = string> = {
 	values: Record<string, Value>;
 };
 
-export type FindViolationsOptions = {
-	/** `null` for the first page, then the `continueCursor` of the previous call. */
-	cursor: string | null;
-	/** How many rows of the index to read in this call. */
-	numItems: number;
+/**
+ * Convex's own pagination options, so `paginationOpts` can be passed as it is.
+ * `numItems` is how many rows to check, not how many violations to return.
+ */
+export type FindViolationsOptions = PaginationOptions & {
 	/**
 	 * Compare missing (`undefined`) and `null` values like any other value.
 	 * Defaults to the index's `uniqueRow` entry in the config, or `false`, so
@@ -33,13 +39,13 @@ export type FindViolationsOptions = {
 	queryExistingWithNullish?: boolean;
 };
 
-export type FindViolationsResult<TN extends string = string> = {
-	violations: UniqueViolation<TN>[];
-	/** `true` once the whole index has been read. */
-	isDone: boolean;
-	/** Pass this as `cursor` to read the next page. */
-	continueCursor: string;
-};
+/**
+ * Convex's own pagination result, with the violations as its `page`. A page can
+ * be empty before `isDone`: its rows were checked and none was a duplicate.
+ */
+export type FindViolationsResult<TN extends string = string> = PaginationResult<
+	UniqueViolation<TN>
+>;
 
 export type FindViolationsFn<S extends SchemaDefinition<GenericSchema, boolean>> = <
 	TN extends TableNamesInDataModel<DataModelFromSchemaDefinition<S>>,
@@ -49,30 +55,6 @@ export type FindViolationsFn<S extends SchemaDefinition<GenericSchema, boolean>>
 	index: UserIndexName<DataModelFromSchemaDefinition<S>, TN>,
 	options: FindViolationsOptions,
 ) => Promise<FindViolationsResult<TN>>;
-
-/**
- * What the cursor carries between pages: Convex's own cursor, plus the values
- * and id of the group the last page ended in, so a group of duplicates split
- * across two pages is still compared with its oldest row.
- */
-type CursorState = { convexCursor: string | null; groupKey?: string; groupFirstId?: string };
-
-const encodeCursor = (state: CursorState) => JSON.stringify(state);
-
-const decodeCursor = (cursor: string | null): CursorState => {
-	if (cursor === null) {
-		return { convexCursor: null };
-	}
-	try {
-		const state = JSON.parse(cursor);
-		if (state && typeof state === 'object' && 'convexCursor' in state) {
-			return state as CursorState;
-		}
-	} catch {}
-	throw new Error(
-		'findViolations: this cursor did not come from findViolations. Pass null for the first page, then the continueCursor it returned.',
-	);
-};
 
 /**
  * Index values as a string that is equal for equal Convex values. Missing and
@@ -93,10 +75,11 @@ export const buildFindViolations = <S extends SchemaDefinition<GenericSchema, bo
 		ctx: { db: GenericDatabaseReader<any> },
 		tableName: string,
 		index: string,
-		options: FindViolationsOptions,
-	) => {
-		const fields = (getTableIndexes(schema, tableName as any) as { indexDescriptor: string; fields: string[] }[])
-			.find((i) => i.indexDescriptor === index)?.fields;
+		{ queryExistingWithNullish, ...paginationOpts }: FindViolationsOptions,
+	): Promise<FindViolationsResult> => {
+		const fields = getTableIndexes(schema, tableName as any).find(
+			(i) => i.indexDescriptor === index,
+		)?.fields;
 
 		if (!fields) {
 			throw new Error(`findViolations: table [${tableName}] has no index [${index}] in the schema.`);
@@ -106,17 +89,14 @@ export const buildFindViolations = <S extends SchemaDefinition<GenericSchema, bo
 			.map((entry) => normalizeIndexConfigEntry<UniqueRowConfigOptions>(entry as any))
 			.find((entry) => entry.index === index);
 		const compareNullish =
-			options.queryExistingWithNullish ?? configured?.queryExistingWithNullish ?? false;
+			queryExistingWithNullish ?? configured?.queryExistingWithNullish ?? false;
 
-		const state = decodeCursor(options.cursor);
-		const result = await ctx.db
-			.query(tableName)
-			.withIndex(index)
-			.paginate({ cursor: state.convexCursor, numItems: options.numItems });
+		const result = await ctx.db.query(tableName).withIndex(index).paginate(paginationOpts);
 
 		// Rows with equal values sit next to each other in the index, so each row
 		// only needs comparing with the group before it.
-		let { groupKey, groupFirstId } = state;
+		let groupKey: string | undefined;
+		let oldestId: string | undefined;
 		const violations: UniqueViolation[] = [];
 
 		for (const doc of result.page) {
@@ -129,27 +109,35 @@ export const buildFindViolations = <S extends SchemaDefinition<GenericSchema, bo
 			}
 
 			const key = groupKeyOf(values);
-			if (key === groupKey && groupFirstId !== undefined) {
+			if (key !== groupKey) {
+				// A later page can start in the middle of a group, so its first group's
+				// oldest row is looked up. That keeps the cursor Convex's own, so
+				// reactive clients can split and re-run a page on its own.
+				const oldest =
+					groupKey === undefined && paginationOpts.cursor !== null
+						? await ctx.db
+								.query(tableName)
+								.withIndex(index, (q: any) =>
+									fields.reduce((range, field, i) => range.eq(field, values[i]), q),
+								)
+								.first()
+						: doc;
+				groupKey = key;
+				oldestId = (oldest ?? doc)._id as string;
+			}
+
+			if (doc._id !== oldestId) {
 				violations.push({
 					id: doc._id as GenericId<string>,
-					existingId: groupFirstId as GenericId<string>,
+					existingId: oldestId as GenericId<string>,
 					values: Object.fromEntries(
 						fields.flatMap((field, i) => (values[i] === undefined ? [] : [[field, values[i]]])),
 					) as Record<string, Value>,
 				});
-			} else {
-				groupKey = key;
-				groupFirstId = doc._id as string;
 			}
 		}
 
-		return {
-			violations,
-			isDone: result.isDone,
-			continueCursor: encodeCursor({
-				convexCursor: result.continueCursor,
-				groupKey,
-				groupFirstId,
-			}),
-		};
+		// splitCursor and pageStatus go through too: "SplitRequired" means the
+		// page may be incomplete, and the caller has to know.
+		return { ...result, page: violations };
 	}) as FindViolationsFn<S>;

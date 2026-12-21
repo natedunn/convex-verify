@@ -27,7 +27,7 @@ const allViolations = async (
 		const page = await t.run((ctx) =>
 			verify.findViolations(ctx, tableName, index as never, { cursor, numItems, ...options }),
 		);
-		violations.push(...page.violations);
+		violations.push(...page.page);
 		calls++;
 		if (page.isDone) return { violations, calls };
 		cursor = page.continueCursor;
@@ -54,7 +54,7 @@ describe("verify.findViolations", () => {
 		);
 
 		expect(page.isDone).toBe(true);
-		expect(page.violations).toEqual([
+		expect(page.page).toEqual([
 			{ id: a2, existingId: a1, values: { email: "a@x.com" } },
 			{ id: a3, existingId: a1, values: { email: "a@x.com" } },
 		]);
@@ -118,7 +118,7 @@ describe("verify.findViolations", () => {
 			await ctx.db.insert("users", { email: "a@x.com", username: "a", profile: { handle: "sam" } }),
 			await ctx.db.insert("users", { email: "b@x.com", username: "b", profile: { handle: "sam" } }),
 		]);
-		const { violations } = await allViolations(t, verify, "users", "by_profile_handle", 100);
+		const { violations } = await allViolations(t, verify, "users", "by_profile_handle", 1);
 		expect(violations).toEqual([
 			{ id: second, existingId: first, values: { "profile.handle": "sam" } },
 		]);
@@ -147,13 +147,15 @@ describe("verify.findViolations", () => {
 			const t = setup();
 			const { verify } = verifyConfig(schema, {});
 			const [none1, none2, red1, red2] = await insertTeams(t);
-			const { violations } = await allViolations(t, verify, "teams", "by_org_name", 100, {
-				queryExistingWithNullish: true,
-			});
-			expect(violations).toEqual([
-				{ id: none2, existingId: none1, values: { orgId: "o1" } },
-				{ id: red2, existingId: red1, values: { orgId: "o1", name: "red" } },
-			]);
+			for (const numItems of [1, 100]) {
+				const { violations } = await allViolations(t, verify, "teams", "by_org_name", numItems, {
+					queryExistingWithNullish: true,
+				});
+				expect(violations).toEqual([
+					{ id: none2, existingId: none1, values: { orgId: "o1" } },
+					{ id: red2, existingId: red1, values: { orgId: "o1", name: "red" } },
+				]);
+			}
 		});
 
 		it("defaults to the index's uniqueRow setting, and an explicit option wins", async () => {
@@ -170,12 +172,38 @@ describe("verify.findViolations", () => {
 		});
 	});
 
-	it("refuses a cursor it didn't make", async () => {
+	it("points a later page at the oldest row that is there now", async () => {
 		const t = setup();
 		const { verify } = verifyConfig(schema, {});
-		await expect(
-			t.run((ctx) => verify.findViolations(ctx, "users", "by_email", { cursor: "nope", numItems: 10 })),
-		).rejects.toThrow(/did not come from findViolations/);
+		const [a1, a2, a3] = await insertUsers(t, ["a@x.com", "a@x.com", "a@x.com"]);
+		const read = (cursor: string | null) =>
+			t.run((ctx) => verify.findViolations(ctx, "users", "by_email", { cursor, numItems: 2 }));
+
+		const first = await read(null);
+		expect((await read(first.continueCursor)).page).toMatchObject([{ id: a3, existingId: a1 }]);
+
+		// The same page, re-run after someone resolves the oldest row.
+		await t.run((ctx) => ctx.db.delete("users", a1!));
+		expect((await read(first.continueCursor)).page).toMatchObject([{ id: a3, existingId: a2 }]);
+	});
+
+	it("says when a page may be incomplete, and both halves of a split find everything", async () => {
+		const t = setup();
+		const { verify } = verifyConfig(schema, {});
+		const [a1, a2, a3, a4] = await insertUsers(t, ["a@x.com", "a@x.com", "a@x.com", "a@x.com"]);
+		const read = (opts: Omit<FindViolationsOptions, "numItems">) =>
+			t.run((ctx) => verify.findViolations(ctx, "users", "by_email", { numItems: 100, ...opts }));
+
+		const whole = await read({ cursor: null, maximumRowsRead: 4 });
+		expect(whole.pageStatus).toBe("SplitRequired");
+		expect(whole.splitCursor).toBeTruthy();
+
+		// What usePaginatedQuery does with a split.
+		const firstHalf = await read({ cursor: null, endCursor: whole.splitCursor });
+		const secondHalf = await read({ cursor: whole.splitCursor!, endCursor: whole.continueCursor });
+		expect(firstHalf.page.map((v) => v.id)).toEqual([a2]);
+		expect(secondHalf.page.map((v) => v.id)).toEqual([a3, a4]);
+		expect(secondHalf.page.every((v) => v.existingId === a1)).toBe(true);
 	});
 
 	it("refuses an index the schema doesn't have", async () => {
@@ -194,13 +222,13 @@ describe("verify.findViolations", () => {
 			const [a1, a2] = await insertUsers(t, ["a@x.com", "a@x.com", "b@x.com"]);
 
 			const first = await t.query(emailViolations, { paginationOpts: { cursor: null, numItems: 1 } });
-			expect(first.violations).toEqual([]);
+			expect(first.page).toEqual([]);
 			expect(first.isDone).toBe(false);
 
 			const second = await t.query(emailViolations, {
 				paginationOpts: { cursor: first.continueCursor, numItems: 1 },
 			});
-			expect(second.violations).toEqual([{ id: a2, existingId: a1, values: { email: "a@x.com" } }]);
+			expect(second.page).toEqual([{ id: a2, existingId: a1, values: { email: "a@x.com" } }]);
 		});
 
 		it("can only be called once per function, like .paginate()", async () => {

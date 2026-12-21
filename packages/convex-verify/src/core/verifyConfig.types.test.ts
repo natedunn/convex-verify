@@ -511,8 +511,8 @@ async function assertFindViolationsTypes(
 	// There even with an empty config: it audits an index before a rule is on.
 	const { verify, wrapDb } = verifyConfig(schema, {});
 	const page = await verify.findViolations(queryCtx, 'users', 'by_username', { cursor: null, numItems: 100 });
-	const id: GenericId<'users'> = page.violations[0]!.id;
-	const existingId: GenericId<'users'> = page.violations[0]!.existingId;
+	const id: GenericId<'users'> = page.page[0]!.id;
+	const existingId: GenericId<'users'> = page.page[0]!.existingId;
 	const next: string = page.continueCursor;
 	void [id, existingId, next];
 

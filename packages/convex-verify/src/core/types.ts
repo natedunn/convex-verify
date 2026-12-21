@@ -806,9 +806,12 @@ export type VerifyRegistry<
 	} & {
 		/**
 		 * Lists rows that already break uniqueness on an index: every row whose
-		 * index values equal an older row's. Read-only and paginated. It works on
-		 * any index of the table, configured or not, so run it before you add a
-		 * rule. It calls `.paginate()`, so call it once per Convex function.
+		 * index values equal an older row's. Read-only, and paginated like
+		 * Convex's `.paginate()`, so call it once per Convex function.
+		 *
+		 * Only pass an index whose values are meant to be unique. Any index of the
+		 * table is accepted, so you can audit before you add the rule, but on one
+		 * like `by_status` almost every row is reported.
 		 */
 		findViolations: FindViolationsFn<S>;
 	}

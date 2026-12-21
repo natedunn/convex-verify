@@ -69,13 +69,15 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
    - A patch that doesn't touch the index's fields is allowed.
    - Rows whose field is missing or `null` never conflict.
 
-   `verify.findViolations` lists them. It works on any index, so the rule doesn't need to be on yet, and it pages through the index to stay within Convex's read limits:
+   `verify.findViolations` lists them, a page at a time.
+
+   **Only audit an index you're about to put in `uniqueColumn` or `uniqueRow`, or that's already there.** It accepts any index you defined on the table, because the rule may not exist yet, and TypeScript can't tell which ones are meant to be unique. On an index like `by_status` or `by_author`, almost every row is reported. Don't loop over all the table's indexes. If you aren't sure a column is meant to be unique, ask the user first.
 
    ```ts
    // convex/audit.ts
    import { paginationOptsValidator } from "convex/server";
-   import { internalAction, internalQuery } from "./_generated/server";
    import { internal } from "./_generated/api";
+   import { internalAction, internalQuery } from "./_generated/server";
    import type { FindViolationsResult, UniqueViolation } from "convex-verify";
    import { verify } from "./verify";
 
@@ -85,25 +87,42 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
    		verify.findViolations(ctx, "users", "by_email", paginationOpts),
    });
 
-   // npx convex run audit:allEmailDuplicates
-   export const allEmailDuplicates = internalAction({
+   // npx convex run audit:auditEmails
+   export const auditEmails = internalAction({
    	args: {},
-   	handler: async (ctx): Promise<UniqueViolation<"users">[]> => {
+   	handler: async (ctx): Promise<{ violations: UniqueViolation<"users">[]; checkedAll: boolean }> => {
    		const violations: UniqueViolation<"users">[] = [];
    		let cursor: string | null = null;
+   		let numItems = 1000;
    		for (;;) {
-   			const page: FindViolationsResult<"users"> = await ctx.runQuery(internal.audit.emailDuplicates, {
-   				paginationOpts: { cursor, numItems: 1000 },
-   			});
-   			violations.push(...page.violations);
-   			if (page.isDone) return violations;
-   			cursor = page.continueCursor;
+   			const result: FindViolationsResult<"users"> = await ctx.runQuery(
+   				internal.audit.emailDuplicates,
+   				{ paginationOpts: { cursor, numItems } },
+   			);
+   			// Convex read too much data to finish this page: read it again, smaller.
+   			if (result.pageStatus === "SplitRequired" && numItems > 1) {
+   				numItems = Math.ceil(numItems / 2);
+   				continue;
+   			}
+   			violations.push(...result.page);
+   			// Stop early: a long list usually means this index isn't meant to be unique.
+   			if (result.isDone || violations.length >= 100) {
+   				return { violations, checkedAll: result.isDone };
+   			}
+   			cursor = result.continueCursor;
    		}
    	},
    });
    ```
 
-   Each violation is `{ id, existingId, values }`: `id` repeats the values of `existingId`, the oldest row that has them. Missing and `null` values are skipped, like the rule; for a `uniqueRow` index with `queryExistingWithNullish: true`, the audit compares them too. Call `findViolations` once per Convex function: it uses `.paginate()`, which Convex allows once. Delete `audit.ts` when you're done, or keep it to run in CI.
+   Each violation is `{ id, existingId, values }`: `id` repeats the values of `existingId`, the oldest row that has them.
+
+   - **Keep the early stop.** If the audit comes back with 100 or more, check that the index is really meant to be unique before you do anything else. `checkedAll: false` means there may be more.
+   - **An empty `page` doesn't mean there are no duplicates.** `numItems` is how many rows were checked. The table is clean only when every page up to `isDone` was empty.
+   - Missing and `null` values are skipped, like the rule. For a `uniqueRow` index with `queryExistingWithNullish: true`, the audit compares them too.
+   - Call `findViolations` once per Convex function: it uses `.paginate()`, which Convex allows once.
+   - **Keep it in an `internalQuery`.** The results contain real values such as emails. For an admin UI, `usePaginatedQuery` needs a public `query`: only write one with the app's own admin check on its first line, as in the README's "Showing duplicates in an admin UI".
+   - Delete `audit.ts` when you're done, or keep it to run in CI.
 3. **Ask the user how to resolve the duplicates.** You could merge them, rename one, or archive one. Don't delete user data on your own.
 4. **If you add a normalizing extension** (lowercase, trim), normalize the existing rows first, in a migration. Otherwise `A@x.com` stored before the extension and a new `a@x.com` won't be seen as the same value. `findViolations` compares stored values, so run it after that migration.
 
