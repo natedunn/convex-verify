@@ -17,6 +17,8 @@ import {
 import { GenericId } from 'convex/values';
 
 import type { FindViolationsFn } from './findViolations';
+import type { FindBrokenLinksFn, FindStaleFn, RepairCopiesFn } from './linkAudits';
+import type { ConfigError, CopyKeysForTable } from './linkTypes';
 import type { ExtensionInput, ExtensionInputForSchema, ExtensionRecord } from './plugin';
 
 // =============================================================================
@@ -295,7 +297,43 @@ type ExtensionFor<S extends SchemaDefinition<GenericSchema, boolean>> =
 	| ExtensionRecord<string, unknown, ExtensionInputForSchema<S>>
 	| ExtensionRecord<string, unknown, ExtensionInput>;
 
-type AllowedVerifyConfigKeys = 'columns' | 'uniqueRow' | 'uniqueColumn' | 'extensions';
+type AllowedVerifyConfigKeys = 'columns' | 'uniqueRow' | 'uniqueColumn' | 'extensions' | 'links';
+
+/** Rejects a rule on a copy column: its value always comes from the row it's linked to. */
+type CheckNoCopyRules<VC, C> = {
+	[TN in keyof C]: {
+		[Col in keyof C[TN]]: Col extends CopyKeysForTable<VC, TN>
+			? ConfigError<`"${Col & string}" is a copy in "links", so it can't have a rule: its value always comes from the linked row`>
+			: unknown;
+	};
+};
+
+/** The top-level columns an index is on. */
+type IndexColumns<DM extends DMGeneric, TN, I> = TN extends keyof DM
+	? I extends keyof DM[TN]['indexes']
+		? DM[TN]['indexes'][I][number] extends infer Field
+			? Field extends `${infer Column}.${string}`
+				? Column
+				: Field
+			: never
+		: never
+	: never;
+
+/** Rejects a uniqueness rule on an index that has a copy column in it. */
+type CheckNoCopyInUnique<DM extends DMGeneric, VC, U> = {
+	[TN in keyof U]: [CopyKeysForTable<VC, TN>] extends [never]
+		? unknown
+		: {
+				[N in keyof U[TN]]: Extract<
+					IndexColumns<DM, TN, U[TN][N] extends { index: infer I } ? I : U[TN][N]>,
+					CopyKeysForTable<VC, TN>
+				> extends infer Copy extends string
+					? [Copy] extends [never]
+						? unknown
+						: ConfigError<`this index has "${Copy}" in it, which is a copy in "links". Use the link column in the index instead.`>
+					: unknown;
+			};
+};
 
 /**
  * Rejects `managedByConfigOnly` without a `value`: the caller can't pass the
@@ -339,14 +377,18 @@ export type ValidateVerifyConfig<
 > = VC extends object
 	? {
 			[K in keyof VC]: K extends 'columns'
-				? ValidateColumnsInput<S, VC[K]>
+				? ValidateColumnsInput<S, VC[K]> & CheckNoCopyRules<VC, VC[K]>
 				: K extends 'uniqueRow'
-					? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>>
+					? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>> &
+							CheckNoCopyInUnique<DataModelForSchema<S>, VC, VC[K]>
 					: K extends 'uniqueColumn'
-						? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>>
+						? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>> &
+								CheckNoCopyInUnique<DataModelForSchema<S>, VC, VC[K]>
 						: K extends 'extensions'
 							? readonly ExtensionFor<S>[]
-							: never;
+							: K extends 'links'
+								? unknown // checked by LinksParam
+								: never;
 	  } & {
 			[K in Exclude<keyof VC, AllowedVerifyConfigKeys>]: never;
 	  }
@@ -411,6 +453,21 @@ export type FrozenColumnBlocked = {
 	readonly "frozen: this column can't change after insert. Use ctx.dangerouslyPatch() or ctx.dangerouslyReplace() to change it.": never;
 };
 
+export type CopyColumnBlocked = {
+	readonly "a copy in links: it always holds the linked row's value. Change the row it's copied from instead.": never;
+};
+
+/** Columns of `TN` that `insert` / `patch` / `replace` don't take. */
+type BlockedOnInsert<VC, TN> = ManagedKeysForTable<VC, TN> | CopyKeysForTable<VC, TN>;
+type BlockedOnUpdate<VC, TN> = BlockedOnInsert<VC, TN> | FrozenKeysForTable<VC, TN>;
+
+/** `Doc` with the copy columns blocked, for the escape hatches: those can't set them either. */
+type WithoutCopies<Doc, Copies extends PropertyKey> = [Copies] extends [never]
+	? Doc
+	: Doc extends unknown
+		? Omit<Doc, Copies & keyof Doc> & { [K in Copies & keyof Doc]?: CopyColumnBlocked }
+		: never;
+
 /** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
 export type InsertInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
@@ -421,9 +478,13 @@ export type InsertInput<
 		? Doc extends unknown
 			? Prettify<
 					MakeOptional<
-						Omit<Doc, ManagedKeysForTable<VC, TN> & keyof Doc>,
+						Omit<Doc, BlockedOnInsert<VC, TN> & keyof Doc>,
 						ValueKeysForTable<VC, TN> & keyof Doc
-					> & { [K in ManagedKeysForTable<VC, TN> & keyof Doc]?: ManagedColumnBlocked }
+					> & {
+						[K in BlockedOnInsert<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
+							? CopyColumnBlocked
+							: ManagedColumnBlocked;
+					}
 				>
 			: never
 		: never;
@@ -438,12 +499,13 @@ export type PatchInput<
 		? Doc extends unknown
 			? Prettify<
 					Partial<
-						Omit<Doc, (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) & keyof Doc>
+						Omit<Doc, BlockedOnUpdate<VC, TN> & keyof Doc>
 					> & {
-						[K in (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) &
-							keyof Doc]?: K extends ManagedKeysForTable<VC, TN>
-							? ManagedColumnBlocked
-							: FrozenColumnBlocked;
+						[K in BlockedOnUpdate<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
+							? CopyColumnBlocked
+							: K extends ManagedKeysForTable<VC, TN>
+								? ManagedColumnBlocked
+								: FrozenColumnBlocked;
 					}
 				>
 			: never
@@ -462,13 +524,14 @@ export type ReplaceInput<
 		? Doc extends unknown
 			? Prettify<
 					MakeOptional<
-						Omit<Doc, (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) & keyof Doc>,
+						Omit<Doc, BlockedOnUpdate<VC, TN> & keyof Doc>,
 						ValueKeysForTable<VC, TN> & keyof Doc
 					> & {
-						[K in (ManagedKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>) &
-							keyof Doc]?: K extends FrozenKeysForTable<VC, TN>
-							? FrozenColumnBlocked
-							: ManagedColumnBlocked;
+						[K in BlockedOnUpdate<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
+							? CopyColumnBlocked
+							: K extends FrozenKeysForTable<VC, TN>
+								? FrozenColumnBlocked
+								: ManagedColumnBlocked;
 					}
 				>
 			: never
@@ -484,22 +547,26 @@ export type DangerousReplaceInput<
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
 > = DistributiveMakeOptional<
-	DocFor<S, TN>,
+	WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>,
 	ValueKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>
 >;
 
-/** What `dangerouslyInsert` accepts: any column; columns with a value are optional. */
+/** What `dangerouslyInsert` accepts: any column except copies; columns with a value are optional. */
 export type DangerousInsertInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = DistributiveMakeOptional<DocFor<S, TN>, ValueKeysForTable<VC, TN>>;
+> = DistributiveMakeOptional<
+	WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>,
+	ValueKeysForTable<VC, TN>
+>;
 
-/** What `dangerouslyPatch` accepts: any column. */
+/** What `dangerouslyPatch` accepts: any column except copies. */
 export type DangerousPatchInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = Partial<DocFor<S, TN>>;
+> = Partial<WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>>;
 
 // =============================================================================
 // Verified db (wrapDb)
@@ -541,7 +608,10 @@ export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boo
 		id: GenericId<NonUnion<TN>>,
 		value: ReplaceInput<S, VC, TN>,
 	): Promise<void>;
-	/** Deletes a document. The id must belong to the named table. */
+	/**
+	 * Deletes a document, and applies `onDelete` of every link that points at it.
+	 * The id must belong to the named table.
+	 */
 	delete<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
@@ -641,7 +711,7 @@ export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, bool
 	dangerouslyPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
-		value: DangerousPatchInput<S, TN>,
+		value: DangerousPatchInput<S, VC, TN>,
 	): Promise<void>;
 	/**
 	 * Convex's own patch, with every convex-verify rule skipped: managed
@@ -673,6 +743,15 @@ export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, bool
 		value: WithOptionalSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
 		options: DangerousWriteOptions,
 	): Promise<void>;
+};
+
+/**
+ * convex-helpers `Triggers`, as far as `wrapDb(ctx, { triggers })` uses it.
+ * Loosely typed so convex-helpers stays optional.
+ */
+export type TriggersLike = {
+	register(tableName: any, trigger: (ctx: any, change: any) => Promise<void>): void;
+	wrapDB: (ctx: any) => any;
 };
 
 /** The ctx `wrapDb(ctx)` returns: `ctx` with a verified `db` and the escape hatches. */
@@ -814,9 +893,29 @@ export type VerifyRegistry<
 		 * like `by_status` almost every row is reported.
 		 */
 		findViolations: FindViolationsFn<S>;
-	}
+	} & (HasKey<VC, 'links'> extends true
+			? {
+					/**
+					 * Lists copies that don't match the row they're copied from, for rows
+					 * written without convex-verify. Read-only, and paginated like
+					 * Convex's `.paginate()`, so call it once per Convex function.
+					 */
+					findStale: FindStaleFn<S, VC>;
+					/**
+					 * Lists rows whose link column points at a row that doesn't exist.
+					 * Read-only, and paginated like `findStale`.
+					 */
+					findBrokenLinks: FindBrokenLinksFn<S, VC>;
+					/**
+					 * Rewrites one row's copies from the rows it links to. Made for
+					 * `migrateOne` of the Convex migrations component. It never applies
+					 * `onDelete`: a broken link is left as it is.
+					 */
+					repairCopies: RepairCopiesFn<S, VC>;
+				}
+			: {})
 >;
 
 export type ConfigRegistry<VC> = Prettify<{
-	[K in BuiltinConfigKey as HasKey<VC, K> extends true ? K : never]: K extends keyof VC ? VC[K] : never;
+	[K in BuiltinConfigKey | 'links' as HasKey<VC, K> extends true ? K : never]: K extends keyof VC ? VC[K] : never;
 }>;

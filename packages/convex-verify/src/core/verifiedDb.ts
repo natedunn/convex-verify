@@ -16,6 +16,7 @@ import type { DangerousWriteOptions } from './types';
 
 const dangerousValues = new WeakSet<object>();
 const skipAllRulesValues = new WeakSet<object>();
+const copyWriteValues = new WeakSet<object>();
 
 const markedCopy = (value: unknown, marks: WeakSet<object>): Record<string, unknown> => {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -31,6 +32,17 @@ export const isMarkedDangerous = (value: unknown): boolean =>
 
 export const isMarkedSkipAllRules = (value: unknown): boolean =>
 	typeof value === 'object' && value !== null && skipAllRulesValues.has(value);
+
+/**
+ * A write a link makes to its `to` rows (synced copies, or a cleared link).
+ * It goes through `ctx.db` so Triggers see it, and the verified db writes it
+ * as it is: the row wasn't edited, so its rules don't run. Never exported to
+ * users.
+ */
+export const markedCopyWrite = (value: Record<string, unknown>) => markedCopy(value, copyWriteValues);
+
+export const isMarkedCopyWrite = (value: unknown): boolean =>
+	typeof value === 'object' && value !== null && copyWriteValues.has(value);
 
 const marked = (value: unknown, options: unknown) =>
 	markedCopy(

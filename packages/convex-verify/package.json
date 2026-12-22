@@ -33,6 +33,7 @@
 		"build": "tsup",
 		"dev": "tsup --watch --dts --sourcemap",
 		"typecheck": "tsc --noEmit",
+		"benchmark:types": "node scripts/type-benchmark.mjs",
 		"test": "vitest",
 		"test:once": "vitest run",
 		"test:coverage": "vitest run --coverage",

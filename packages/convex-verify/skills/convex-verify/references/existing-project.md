@@ -40,7 +40,7 @@ import schema from "./schema";
 export const { wrapDb, verify } = verifyConfig(schema, {});
 ```
 
-Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app already wraps its mutations (Triggers, row-level security), put `wrapDb` innermost: `triggers.wrapDB(wrapDb(ctx))`, as in [SKILL.md](../SKILL.md#with-triggers).
+Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app uses Triggers, use the version in [SKILL.md](../SKILL.md#with-triggers): `wrapDb(ctx, { triggers })`. If it wraps `ctx.db` in another way (row-level security, for example), put `wrapDb` innermost.
 
 Then change every file's `mutation` / `internalMutation` import from `./_generated/server` to `./functions`, and every helper function's `MutationCtx` too. With no rules, the wrapped `ctx.db` behaves like Convex's, so you can switch everything over before any rule exists. A few things change:
 
@@ -146,6 +146,33 @@ TypeScript lists every patch that passes the column, including objects forwarded
 - **A product feature changes the column:** the column isn't really frozen. Ask the user before freezing it.
 - **An admin or migration path changes it on purpose:** use `ctx.dangerouslyPatch`.
 - **The value is just passed along unchanged** (a form that sends the whole object, for example): stop sending the column. Passing it is refused, even when it's equal to the stored value or `undefined`.
+
+### `links`
+
+Look for the code a link replaces: a mutation that deletes a row and then loops over its dependents, a rename that patches copies in other tables, a trigger that does either, or a `v.id("...")` column whose target can be deleted while rows still point at it.
+
+1. **Prepare the schema and deploy.** The link column needs an index that starts with it. Add new copy columns as `v.optional(...)`, since existing rows don't have them. If `onDelete` is `{ set: ... }`, the link column has to be optional too.
+2. **Ask the user what a delete should do** for each link: delete the dependents, refuse the delete, or keep them without the link. `"cascade"` deletes user data that the app may have kept until now.
+3. **Add the link, and delete the code it replaces,** triggers included.
+4. **Fill the copies of the existing rows** with the [migrations component](https://www.convex.dev/components/migrations):
+
+   ```ts
+   // convex/migrations.ts
+   import { Migrations } from "@convex-dev/migrations";
+   import { components } from "./_generated/api";
+   import type { DataModel } from "./_generated/dataModel";
+   import { verify } from "./verify";
+
+   export const migrations = new Migrations<DataModel>(components.migrations);
+
+   export const fillPostCopies = migrations.define({
+   	table: "posts",
+   	migrateOne: (ctx, post) => verify.repairCopies(ctx, "posts", post),
+   });
+   ```
+
+   `repairCopies` writes only the copy columns, so `updatedAt` doesn't move. It never deletes anything.
+5. **Find links that are already broken** with `verify.findBrokenLinks(ctx, "posts", paginationOpts)`, and ask the user what to do with those rows. `repairCopies` skips them. `verify.findStale` takes the same arguments and lists copies that don't match. Both return Convex's pagination result, so call one once per function and page until `isDone`, like `findViolations` above. Keep them in an `internalQuery`.
 
 ## 4. Lock it in
 

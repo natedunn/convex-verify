@@ -9,7 +9,7 @@ import { verifyConfig } from "./verifyConfig";
 
 const setup = () => convexTest(schema, modules);
 
-type Verify = ReturnType<typeof verifyConfig<any, typeof schema, {}>>["verify"];
+type Verify = ReturnType<typeof verifyConfig<any, typeof schema, {}, readonly []>>["verify"];
 
 /** Reads every page with `numItems` rows per call and returns all violations. */
 const allViolations = async (

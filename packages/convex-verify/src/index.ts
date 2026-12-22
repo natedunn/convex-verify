@@ -37,6 +37,13 @@ export type {
 	FindViolationsOptions,
 	FindViolationsResult,
 	UniqueViolation,
+	// Links
+	BrokenLink,
+	StaleCopy,
+	LinkErrorCode,
+	LinkErrorData,
+	CopyKeysForTable,
+	LinkedTables,
 	// Config data types
 	ColumnValueCtx,
 	ColumnValue,
@@ -62,6 +69,8 @@ export type {
 	DangerousWriteOptions,
 	ManagedColumnBlocked,
 	FrozenColumnBlocked,
+	CopyColumnBlocked,
+	TriggersLike,
 	// Direct verify types
 	VerifyInsertInput,
 	VerifyPatchInput,
