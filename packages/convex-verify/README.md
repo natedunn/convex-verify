@@ -311,7 +311,7 @@ const { _id, _creationTime, ...saved } = backup;
 await ctx.dangerouslyReplace("posts", id, saved);
 ```
 
-**With `{ skipAllRules: true }`** they skip convex-verify entirely: no column rules, no extensions, no links, no uniqueness checks. They take Convex's own input types, so nothing is filled in and every required column must be passed. Only Convex's schema validation and your Triggers still apply. Use it for maintenance code the rules get in the way of: a cron or migration has no signed-in user for a value function or an ownership check to read, and shouldn't bump `updatedAt` on every row it touches.
+**With `{ skipAllRules: true }`** they skip convex-verify entirely: no column rules, no extensions, no links, no uniqueness checks. They take Convex's own input types, so nothing is filled in and every required column must be passed. Only your Triggers and Convex's schema validation still apply, unless the schema sets [`schemaValidation: false`](#schemavalidation-false). Use it for maintenance code the rules get in the way of: a cron or migration has no signed-in user for a value function or an ownership check to read, and shouldn't bump `updatedAt` on every row it touches.
 
 ```ts
 // Backfill views on old posts without bumping updatedAt.
@@ -822,6 +822,77 @@ Each batch commits on its own, so the job is no longer all or nothing. A duplica
 ### Writes that skip convex-verify
 
 `npx convex import`, the dashboard's data editor, and any mutation that doesn't use the wrapped ctx write straight to the database. No values are filled, no column rule or link runs, and nothing is checked for uniqueness. When the rules matter, import through a mutation like the ones above.
+
+---
+
+## Migrations
+
+convex-verify checks each write. Convex's schema says what a document may hold. To change a column, change the schema the Convex way, and choose on purpose which `ctx.db` the migration writes through.
+
+### Changing a column's type
+
+Widen, migrate, then narrow. Don't turn off `schemaValidation` to get a change through: see [below](#schemavalidation-false).
+
+1. **Widen** the validator so it accepts the old and the new value, for example `v.union(v.string(), v.number())`, or `v.optional(...)` for a new column. Deploy, and change the code that writes the column to write the new value.
+2. **Migrate** the old rows with the [migrations component](https://www.convex.dev/components/migrations), below.
+3. **Narrow** the validator to the new value. On a big table, stage it first (Convex 1.47 or later): Convex checks the existing rows in the background while the wide validator stays enforced. Once `npx convex deploy --dry-run` reports it validated, move it into `defineTable`. See Convex's [staged validators](https://docs.convex.dev/database/schemas#staged-validators).
+
+```ts
+// convex/schema.ts, step 3 on a big table
+posts: defineTable({
+	title: v.string(),
+	views: v.union(v.string(), v.number()),
+}).staged({ views: v.number() }),
+```
+
+The types follow the validator in `defineTable`, not the staged one, and so do convex-verify's rules. A uniqueness rule can't name a [staged index](https://docs.convex.dev/database/reading-data/indexes/#staged-indexes) either: it isn't in the schema's types until it's enabled, as in Convex's own `withIndex`.
+
+### Which `ctx.db` a migration writes through
+
+The migrations component runs `migrateOne` in an internal mutation, and writes the patch it returns with `ctx.db.patch`. The `internalMutation` you give it decides whether convex-verify runs:
+
+| Migrations                                                          | `migrateOne`'s `ctx.db`, and the patch it returns                |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `new Migrations<DataModel>(components.migrations)`                  | Convex's own. No convex-verify rule runs, like `{ skipAllRules: true }` |
+| `new Migrations<DataModel>(components.migrations, { internalMutation })`, with `internalMutation` from `./functions` | Verified. Every rule runs, as in your other mutations           |
+
+```ts
+// convex/migrations.ts
+import { Migrations } from "@convex-dev/migrations";
+import { components } from "./_generated/api";
+import type { DataModel } from "./_generated/dataModel";
+import { internalMutation } from "./functions";
+
+// Writes skip convex-verify.
+export const migrations = new Migrations<DataModel>(components.migrations);
+
+// Writes run convex-verify.
+export const verifiedMigrations = new Migrations<DataModel>(components.migrations, { internalMutation });
+
+export const viewsToNumbers = migrations.define({
+	table: "posts",
+	migrateOne: (ctx, post) => (typeof post.views === "string" ? { views: Number(post.views) } : undefined),
+});
+```
+
+**Most migrations should skip the rules.** Reshaping a column, backfilling and fixing old data aren't edits by a user. Through the rules, a managed column like `updatedAt` would be rewritten on every row, a frozen column couldn't change, and a value function would find nobody signed in.
+
+**Use the verified one when the writes must behave like your app's own,** for example a migration that renames usernames, where every post that copies the name has to follow. Each batch is one mutation, so the rows a link changes count towards that batch's limits. Lower the migration's `batchSize` if it throws `LINK_LIMIT_EXCEEDED`.
+
+**After a migration that skipped the rules,** check what it may have broken:
+
+- It changed a column in a unique index: run [`findViolations`](#finding-existing-duplicates) on that index.
+- It changed a link column or a column that a link copies: run [`findBrokenLinks` and `findStale`](#existing-data), and [`repairCopies`](#existing-data) to fix the copies.
+
+### `schemaValidation: false`
+
+convex-verify's rules don't depend on it: they run the same with it on or off. What you lose is Convex checking every write against the schema, which is what catches the writes TypeScript can't see:
+
+- code that uses `as any`, and mutations that take `v.any()` arguments
+- `{ skipAllRules: true }` writes, and migrations that skip the rules, which nothing else checks
+- dashboard edits and `npx convex import`
+
+A bad value in a copied column also spreads to every row that copies it. Leave schema validation on, and change columns with the steps above.
 
 ---
 

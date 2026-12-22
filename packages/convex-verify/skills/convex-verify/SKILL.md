@@ -191,6 +191,30 @@ export const importUsers = internalMutation({
 
 Keep the margin (`100`) above what one row reads. Each batch commits on its own: tell the user the job is no longer all or nothing. `npx convex import` and dashboard edits skip convex-verify entirely (no values, no rules, no links, no uniqueness), so import through a mutation like this when the rules matter.
 
+## Migrations
+
+Change a column the Convex way: widen the validator, migrate the rows, then narrow it. On a big table, narrow with `.staged({ ... })` first (Convex 1.47 or later), so the existing rows are checked in the background. The README's "Migrations" section has the steps.
+
+The [migrations component](https://www.convex.dev/components/migrations) writes through the `internalMutation` it's given:
+
+```ts
+// convex/migrations.ts
+import { Migrations } from "@convex-dev/migrations";
+import { components } from "./_generated/api";
+import type { DataModel } from "./_generated/dataModel";
+import { internalMutation } from "./functions";
+
+// Writes skip convex-verify, like { skipAllRules: true }.
+export const migrations = new Migrations<DataModel>(components.migrations);
+
+// Writes run every rule, as in the app's own mutations.
+export const verifiedMigrations = new Migrations<DataModel>(components.migrations, { internalMutation });
+```
+
+- **Default to `migrations`, which skips the rules,** for reshaping, backfills and data fixes. Through the rules, managed columns like `updatedAt` would be rewritten on every row, frozen columns couldn't change, and value functions would find nobody signed in.
+- **Use `verifiedMigrations` only when the writes must behave like the app's,** such as renaming a column that a link copies, so the copies follow. Lower `batchSize` if it throws `LINK_LIMIT_EXCEEDED`.
+- **After a migration that skipped the rules,** check what it touched: `verify.findViolations` for a column in a unique index, and `verify.findBrokenLinks` / `verify.findStale` for a link column or a copied column, then `verify.repairCopies` in a migration.
+
 ## Hard rules
 
 1. **Route every write to a configured table through a wrapped `ctx`:** `ctx.db` in a mutation from `./functions`. A raw `mutation` from `./_generated/server`, or any unwrapped `ctx.db`, skips the rules. Never import `mutation`, `internalMutation` or `MutationCtx` from `./_generated/server` outside `convex/functions.ts`.
@@ -202,7 +226,8 @@ Keep the margin (`100`) above what one row reads. Each batch commits on its own:
 7. **Don't add locking around uniqueness.** The check and the write run in the same Convex mutation, which is a serializable transaction, so two concurrent writes can't both pass.
 8. **Normalize in an extension, not in each mutation.** Extensions run before the uniqueness checks, so lowercasing an email there makes `A@x.com` and `a@x.com` conflict.
 9. **convex-verify does not check who may write.** Authorization stays in your mutation, or in an extension.
-10. **Value functions only read.** They get `{ auth, db }`, and `db` can only read (`get`, `query`, `normalizeId`, `system`). Throw a `ConvexError` in one to refuse the write, for example when nobody is signed in.
+10. **Never set `schemaValidation: false` to get a migration through.** Widen, migrate and narrow instead, as in [Migrations](#migrations). Without schema validation, nothing checks `{ skipAllRules: true }` writes, migrations that skip the rules, `as any` code or dashboard edits. If the project already has it off, tell the user what that leaves unchecked.
+11. **Value functions only read.** They get `{ auth, db }`, and `db` can only read (`get`, `query`, `normalizeId`, `system`). Throw a `ConvexError` in one to refuse the write, for example when nobody is signed in.
 
 ## Errors
 
