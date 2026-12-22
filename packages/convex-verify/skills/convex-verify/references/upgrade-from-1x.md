@@ -1,0 +1,157 @@
+# Upgrade from convex-verify 1.x to 2.x
+
+2.x replaces `defaultValues` and `protectedColumns` with `columns`, replaces the `insert` / `patch` helpers with a wrapped `ctx.db`, and fixes several uniqueness bugs. Most of the work is mechanical and the typecheck finds it. The changes the typecheck can't find are in [step 5](#5-check-the-runtime-changes-the-typecheck-cant-see). Go through them one by one.
+
+## 1. Find out which 1.x API the app uses
+
+Look at the app's verify config (usually `convex/verify.ts`):
+
+| You see | API |
+| --- | --- |
+| `defaultValuesConfig(schema, ...)`, `uniqueRowConfig(schema, ...)`, `plugins: [...]`, `createValidatePlugin(...)`, or imports from `convex-verify/plugins`, `/transforms` or `/configs` | 1.0 |
+| The same wrappers, but `extensions: [...]` and `createExtension<typeof schema>(...)` | 1.1 |
+| Plain objects: `defaultValues: { ... }`, `protectedColumns: { ... }`, `createExtension(schema, ...)` | 1.2 |
+
+Then upgrade the package:
+
+```bash
+npm install convex-verify@^2 convex-helpers
+```
+
+2.x needs `convex` 1.34.1 or later (1.0 accepted 1.31.3).
+
+## 2. Rewrite the config
+
+**1.0 and 1.1 only: unwrap first.** Each wrapper's argument becomes the plain value:
+
+| 1.0 / 1.1 | 2.x |
+| --- | --- |
+| `uniqueRow: uniqueRowConfig(schema, X)` | `uniqueRow: X` |
+| `uniqueColumn: uniqueColumnConfig(schema, X)` | `uniqueColumn: X` |
+| `uniqueRowConfig(...)` / `uniqueColumnConfig(...)` inside `plugins` | Move each to the `uniqueRow` / `uniqueColumn` key |
+| `plugins: [...]` | `extensions: [...]` |
+| imports from `convex-verify/plugins`, `/transforms`, `/configs` | `convex-verify` |
+| `const { configs } = verifyConfig(...)` | `config` (only the built-in keys) |
+
+**All 1.x: move to `columns`.**
+
+| 1.x | 2.x |
+| --- | --- |
+| `defaultValues: { posts: { status: "draft" } }` (or wrapped in `defaultValuesConfig`) | `columns: { posts: { status: { value: "draft" } } }` |
+| `defaultValues: () => ({ posts: { createdAt: Date.now() } })` | `columns: { posts: { createdAt: { value: () => Date.now() } } }` |
+| `defaultValues: async () => ({ posts: { category: await load() } })` | `columns: { posts: { category: { value: async (ctx) => load(ctx) } } }` |
+| `protectedColumns: { posts: ["authorId"] }` | `columns: { posts: { authorId: { frozen: true } } }` |
+| A column in both | One entry: `{ value: ..., frozen: true }` |
+| `verify.defaultValues("posts", data)` | `verify.columns("posts", data)`. With value functions, use `verify.columns({ ctx, tableName: "posts", operation: "insert", schema, data })`. |
+| `verify.protectedColumns(...)` / `stripProtectedPatchColumns(...)` | Removed. `ctx.db.patch` refuses frozen columns itself. |
+
+A function `defaultValues` built every table's defaults on each insert. A `value` function belongs to one column and runs only when that column needs a value. It gets `{ auth, db }`, with `db` read-only, so it can look up the signed-in user.
+
+Now ask whether any of these columns should be `managedByConfigOnly`. That fits a column the client should never send, like `updatedAt` or the author's id: `{ value: ..., managedByConfigOnly: true }`. 1.x had no way to say this. Ask the user before changing what callers may pass.
+
+**1.0 custom plugins → extensions.** Rewrite each `createValidatePlugin(name, config, { insert, patch })` as one function:
+
+```ts
+// 1.0
+const requiredFields = createValidatePlugin("requiredFields", { fields: ["title"] }, {
+	insert: (context, data) => { /* uses context.config.fields */ return data; },
+});
+
+// 2.x
+const requiredFields = createExtension(schema, (input) => {
+	// Narrow by table and operation first, so input.data has the posts columns.
+	if (input.tableName !== "posts" || input.operation !== "insert") return input.data;
+	for (const field of ["title"] as const) {
+		if (!input.data[field].trim()) {
+			throw new ConvexError({ code: "VALIDATION_ERROR", message: `Missing ${field}` });
+		}
+	}
+	return input.data;
+});
+```
+
+The renames:
+
+- `context.ctx` → `input.ctx`
+- `context.patchId` → `input.patchId`
+- `context.tableName` → `input.tableName`
+- `context.operation`, `context.schema` → `input.operation`, `input.schema`
+- `context.onFail` → removed: there is no `onFail` in 2.x
+- `context.config` → a constant in the closure
+- `data` → `input.data`
+
+A plugin that ran on every table needs a `tableName` check now, because `input.data` is only typed once it's narrowed to one table. Change `ctx.db.get(id)` to `ctx.db.get(tableName, id)` while you're there.
+
+## 3. Move the writes to `ctx.db`
+
+2.x doesn't return `insert`, `patch`, `dangerouslyInsert` or `dangerouslyPatch`. It returns `wrapDb`, which makes `ctx.db` run the rules.
+
+1. Export `wrapDb` from the config: `export const { wrapDb, verify } = verifyConfig(schema, { ... })`.
+2. Create `convex/functions.ts` as in [new-project.md](new-project.md#5-convexfunctionsts-wrap-ctxdb-once). If the app uses Triggers, use the version in [SKILL.md](../SKILL.md#with-triggers).
+3. In every file with mutations, import `mutation` / `internalMutation` from `./functions` instead of `./_generated/server`, and do the same for `MutationCtx` in helper functions.
+4. Rewrite the calls:
+
+| 1.x | 2.x |
+| --- | --- |
+| `insert(ctx, "posts", data)` | `ctx.db.insert("posts", data)` |
+| `patch(ctx, "posts", id, data)` | `ctx.db.patch("posts", id, data)` |
+| `dangerouslyPatch(ctx, "posts", id, data)` | `ctx.dangerouslyPatch("posts", id, data)` |
+| `insert(ctx, "posts", data, { onFail })` | `ctx.db.insert("posts", data)` in a `try`; read the conflict from the `ConvexError`'s `data` (`existingId` and the column or columns) |
+| `ctx.db.patch(id, data)` (id only) | `ctx.db.patch("posts", id, data)`: the verified `ctx.db` refuses the id-only forms |
+
+Direct `ctx.db` writes that used to bypass the helpers now go through the rules too. If one of them must keep skipping convex-verify (a migration, say), change it to `ctx.dangerouslyInsert` / `ctx.dangerouslyPatch` / `ctx.dangerouslyReplace` with `{ skipAllRules: true }` as the last argument, and a comment that says why.
+
+## 4. Run the typecheck and fix what it reports
+
+- **`not assignable to type 'FrozenColumnBlocked'` on a patch:** the column is frozen. In 1.x it was dropped silently, so the call never changed it. Remove it from the call, or pick the fields out of a forwarded object, and behaviour stays the same.
+- **`not assignable to type 'ManagedColumnBlocked'`:** the column is now `managedByConfigOnly`. Remove it.
+- **An index name rejected in `uniqueColumn`/`uniqueRow`:** see the uniqueness changes in step 5.
+- **`'identifiers' does not exist`, or a `{ index: ... }` entry rejected in `uniqueColumn`:** `identifiers` is removed. Delete it, and write a `uniqueColumn` entry as the plain index name (`"by_email"`). Then read the `identifiers` item in step 5.
+- **`onFail`, `OnFailArgs` or `OnFailCallback`:** removed. Catch the `ConvexError` instead: a uniqueness error's `data` has `existingId` and the column or columns (types `UniqueColumnErrorData` and `UniqueRowErrorData`). Column rules throw instead of reporting `editableColumn` / `requiredColumn`.
+
+Don't fix any of these with a cast.
+
+## 5. Check the runtime changes the typecheck can't see
+
+Go through each item and fix or confirm it.
+
+**Column rules**
+
+- [ ] **A patch throws on frozen columns instead of stripping them.** TypeScript catches this, including objects forwarded whole, but only for typed data. Data typed `any`, or cast, still reaches the runtime and throws `COLUMN_RULE_ERROR` where 1.x dropped the column. Look for casts and `v.any()` arguments on `ctx.db.patch` calls.
+- [ ] **A literal `undefined` for a frozen column** (`ctx.db.patch("posts", id, { orgId: undefined })`) type-checks, but it throws, because it would remove the field. In 1.x it was dropped. On an insert, `undefined` for a managed column counts as left out, and the config's value is written.
+- [ ] **Extensions that set a protected column during `patch`** now throw instead of having it stripped. Move that write to `ctx.dangerouslyPatch`, or stop doing it.
+- [ ] **`ctx.db.replace` calls on configured tables skipped every rule in 1.x.** On the wrapped `ctx.db` they go through the rules: plain columns you leave out are still removed, but values are filled, managed columns rewritten and frozen ones kept. Passing a frozen column is refused; use `ctx.dangerouslyReplace` to restore a document exactly.
+- [ ] **Extensions also run on `replace`,** with `operation: "replace"`, `patchId`, and the whole document as `data`. An extension that treats every operation other than `"insert"` as a partial patch still works, but check any that compare `operation` against `"patch"` alone.
+- [ ] **A default now applies when the caller passes `undefined` explicitly**, as in `{ status: args.status }` with no `args.status`. 1.x kept the `undefined`, so the field stayed empty, or the schema validator refused the insert.
+
+**Uniqueness** (fixed in 2.x, and stricter as a result)
+
+- [ ] **`uniqueColumn` reads the checked field from the index definition.** 1.x stripped `by_` from the index name. An index whose name didn't match its field (`by_userEmail` on `email`) enforced nothing in 1.x, and enforces `email` in 2.x. Look for existing duplicates on those fields with `verify.findViolations`, as in [existing-project.md](existing-project.md#uniquecolumn--uniquerow), and ask the user how to resolve them.
+- [ ] **`uniqueColumn` only accepts one-field indexes**, and `uniqueRow` only accepts indexes with two or more fields. In 1.x a compound index in `uniqueColumn` enforced its first field when the name matched that field (`by_orgId` on `["orgId", "name"]`), and nothing otherwise (`by_org_name`). To make that first field unique, add a one-field index for it. To make the combination unique, move the index to `uniqueRow`. Either way, look for existing duplicates first.
+- [ ] **Convex's `by_id` and `by_creation_time` indexes are rejected** in `uniqueRow` and `uniqueColumn`. Remove them: `_id` is already unique.
+- [ ] **`queryExistingWithNullish` (a `uniqueRow` option) now works.** In 1.x it did nothing. If it's set, missing and `null` values now count as equal, so writes that passed before may be refused.
+- [ ] **Rows that are already duplicates now raise a uniqueness error.** Patching an indexed field of such a row is refused until the duplicate is resolved. `verify.findViolations` lists them.
+- [ ] **`identifiers` is removed.** In 1.x a matching row counted as "the same document" when any listed field matched, on insert and on patch. So `identifiers: ["_id", "clerkId"]` let a second user row with the same email in if it had the same `clerkId`. In 2.x only the row being patched counts as the same document. Writes that relied on it now fail with a uniqueness error, and duplicates it let in show up in `verify.findViolations`. If the code inserted with it to mean "this user may already exist", look the row up first (by `clerkId`, say), then patch it or insert a new one.
+
+**Patch ids**
+
+- [ ] **`ctx.db.patch("users", postId, ...)` throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it silently patched the post. Direct `verify.uniqueRow` / `verify.uniqueColumn` patch calls check the id too.
+
+**Fewer refusals** (no action needed, but tests that expected the old errors will fail)
+
+- [ ] A `uniqueRow` patch that doesn't touch any field of the index skips the check.
+- [ ] A `uniqueRow` patch that unsets an optional index field no longer throws "Incomplete data".
+
+## 6. Verify
+
+```bash
+rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|onFail|OnFail|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "\b(insert|patch|replace|dangerously(Insert|Patch|Replace))\(ctx" convex/ src/
+rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/
+```
+
+The first two should return nothing, and the third only `convex/functions.ts`. They cover the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, `onFail` with `OnFailArgs` and `OnFailCallback`, the `insert(ctx, ...)` helper calls, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
+
+- [ ] The typecheck passes with no casts added to `ctx.db` arguments.
+- [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).
+- [ ] The step 5 items are resolved, and `verify.findViolations` found no duplicates on any unique index, or the user decided what to do with them.

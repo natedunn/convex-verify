@@ -9,7 +9,7 @@ import {
 } from "convex/server";
 import { GenericId } from "convex/values";
 
-import { DMGeneric, OnFailCallback } from "./types";
+import { DMGeneric } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -23,7 +23,6 @@ export type InsertExtensionContext<
 	ctx: MutationCtx<DM>;
 	tableName: TN;
 	operation: "insert";
-	onFail?: OnFailCallback<any>;
 	schema: S;
 	patchId?: undefined;
 };
@@ -37,7 +36,23 @@ export type PatchExtensionContext<
 	tableName: TN;
 	operation: "patch";
 	patchId: GenericId<TN>;
-	onFail?: OnFailCallback<any>;
+	schema: S;
+};
+
+/**
+ * A replace writes a whole document over an existing one, so `data` is a full
+ * document (column rules have filled values and carried frozen columns over)
+ * and `patchId` is the replaced document's id.
+ */
+export type ReplaceExtensionContext<
+	TN extends string = string,
+	DM extends DMGeneric = DMGeneric,
+	S extends SchemaDefinition<GenericSchema, boolean> = SchemaDefinition<GenericSchema, boolean>,
+> = {
+	ctx: MutationCtx<DM>;
+	tableName: TN;
+	operation: "replace";
+	patchId: GenericId<TN>;
 	schema: S;
 };
 
@@ -45,7 +60,10 @@ export type ExtensionContext<
 	TN extends string = string,
 	DM extends DMGeneric = DMGeneric,
 	S extends SchemaDefinition<GenericSchema, boolean> = SchemaDefinition<GenericSchema, boolean>,
-> = InsertExtensionContext<TN, DM, S> | PatchExtensionContext<TN, DM, S>;
+> =
+	| InsertExtensionContext<TN, DM, S>
+	| PatchExtensionContext<TN, DM, S>
+	| ReplaceExtensionContext<TN, DM, S>;
 
 export type ExtensionInput<
 	TData = unknown,
@@ -70,6 +88,10 @@ export type ExtensionInputForSchema<S extends SchemaDefinition<GenericSchema, bo
 		| ExtensionInput<
 				Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>,
 				PatchExtensionContext<TN, DataModelForSchema<S>, S>
+		  >
+		| ExtensionInput<
+				WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
+				ReplaceExtensionContext<TN, DataModelForSchema<S>, S>
 		  >;
 }[TableNamesInDataModel<DataModelForSchema<S>>];
 

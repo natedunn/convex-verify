@@ -1,6 +1,5 @@
 // Main verifyConfig function
 export { verifyConfig } from './verifyConfig';
-export { stripProtectedPatchColumns } from './builtins';
 
 // Extension system
 import {
@@ -21,6 +20,17 @@ export type {
 	SchemaExtension,
 } from './plugin';
 
+export type {
+	FindViolationsFn,
+	FindViolationsOptions,
+	FindViolationsResult,
+	UniqueViolation,
+} from './findViolations';
+
+export type { LinkErrorCode, LinkErrorData } from './links';
+export type { BrokenLink, StaleCopy } from './linkAudits';
+export type { CopyKeysForTable, LinkedTables } from './linkTypes';
+
 // All types
 export type {
 	// Utility types
@@ -28,40 +38,58 @@ export type {
 	MakeOptional,
 	// Base types
 	BaseConfigReturn,
-	// OnFail types
-	OnFailArgs,
-	OnFailCallback,
+	// Uniqueness error data
+	UniqueColumnConflict,
+	UniqueRowConflict,
+	UniqueColumnErrorData,
+	UniqueRowErrorData,
 	// Config data types
 	DMGeneric,
 	DataModelForSchema,
 	MutationCtxForSchema,
-	DefaultValuesConfigData,
-	DefaultValuesConfigInput,
-	ProtectedColumnsConfigData,
+	ColumnValueCtx,
+	ColumnValue,
+	ColumnRule,
+	ColumnsConfigData,
 	// Index-based config types
-	IndexConfigBaseOptions,
 	IndexConfigEntry,
 	NormalizedIndexConfig,
+	SystemIndexName,
+	UserIndexName,
+	SingleFieldIndexName,
+	MultiFieldIndexName,
 	// UniqueRow types
 	UniqueRowConfigOptions,
 	UniqueRowConfigEntry,
 	UniqueRowConfigData,
 	// UniqueColumn types
-	UniqueColumnConfigOptions,
 	UniqueColumnConfigEntry,
 	UniqueColumnConfigData,
 	// VerifyConfig types
 	VerifyConfigInput,
 	// Type extraction helpers
-	ExtractDefaultValuesConfig,
-	OptionalKeysForTable,
 	HasKey,
-	ExtractProtectedColumnsConfig,
-	ProtectedKeysForTable,
+	ColumnRulesForTable,
+	ValueKeysForTable,
+	ManagedKeysForTable,
+	FrozenKeysForTable,
+	InsertInput,
+	PatchInput,
+	DangerousInsertInput,
+	DangerousPatchInput,
+	ReplaceInput,
+	DangerousReplaceInput,
+	VerifiedCtx,
+	VerifiedDatabaseWriter,
+	VerifiedEscapeHatches,
+	DangerousWriteOptions,
+	ManagedColumnBlocked,
+	FrozenColumnBlocked,
+	CopyColumnBlocked,
+	TriggersLike,
 	VerifyInsertInput,
 	VerifyPatchInput,
-	DefaultValuesVerifyFn,
-	ProtectedColumnsVerifyFn,
+	ColumnsVerifyFn,
 	ExtensionStyleVerifyFn,
 	BuiltinConfigKey,
 	VerifyRegistry,

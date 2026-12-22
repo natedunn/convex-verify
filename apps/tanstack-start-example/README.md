@@ -12,18 +12,20 @@ No relative imports, no secondary repo checkout.
 
 ## Versions
 
-- `@tanstack/react-start`: `1.167.16` (`latest` npm tag)
-- `@tanstack/react-router`: `1.168.10` (`latest` npm tag)
-- `convex`: `1.34.1` (`latest` npm tag)
+- `@tanstack/react-start`: `1.167.16`
+- `@tanstack/react-router`: `1.168.10`
+- `convex`: `1.51.2`
 
 ## What it tests
 
-- `createExtension` lowercases and trims email addresses
-- `uniqueColumn` prevents duplicates after normalization
-- inline `defaultValues` fills `status` and `createdAt`
+- `columns: value`: `status` gets a value when the caller leaves it out, and `createdAt` is `managedByConfigOnly` + `frozen`, so only the config writes it, once. `verify.columns` previews the result without writing.
+- `columns: frozen`: a normal `ctx.db.patch` that changes `ownerId` is refused with `COLUMN_RULE_ERROR`; `ctx.dangerouslyPatch` changes it on purpose.
+- `uniqueColumn`: duplicate emails are rejected, after an extension (`createExtension`) lowercases and trims them.
+- `uniqueRow`: the same slug is allowed in different teams but not twice in one team.
 
-The `convex-verify` setup for the example lives in `convex/verify.ts`, so the
-mutation file stays focused on the app-facing handlers.
+The `convex-verify` setup for the example lives in `convex/verify.ts`, and
+`convex/functions.ts` wraps `ctx.db` with it (a convex-helpers custom mutation),
+so the mutation files write with plain `ctx.db` calls.
 
 ## Setup
 

@@ -39,10 +39,10 @@ function RootComponent() {
             </p>
             <nav className="nav">
               <Link to="/">Overview</Link>
-              <Link to="/default-values">defaultValues</Link>
+              <Link to="/default-values">columns: value</Link>
               <Link to="/unique-column">uniqueColumn</Link>
               <Link to="/unique-row">uniqueRow</Link>
-              <Link to="/protected-columns">protectedColumns</Link>
+              <Link to="/protected-columns">columns: frozen</Link>
             </nav>
           </header>
 

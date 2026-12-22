@@ -35,20 +35,20 @@ describe("schema-aware extensions", () => {
 			};
 		});
 
-		const { insert, patch } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeEmail],
 		});
 
 		let userId: GenericId<"users">;
 		await t.run(async (ctx) => {
-			userId = await insert(ctx, "users", {
+			userId = await wrapDb(ctx).db.insert("users", {
 				email: " ALICE@EXAMPLE.COM ",
 				username: "alice",
 			});
 		});
 
 		await t.run(async (ctx) => {
-			await patch(ctx, "users", userId!, {
+			await wrapDb(ctx).db.patch("users", userId!, {
 				email: " BOB@EXAMPLE.COM ",
 			});
 		});
@@ -139,12 +139,12 @@ describe("schema-aware extensions", () => {
 			};
 		});
 
-		const { insert } = verifyConfig(schema, {
+		const { wrapDb } = verifyConfig(schema, {
 			extensions: [normalizeEmail],
 		});
 
 		await t.run(async (ctx) => {
-			const userId = await insert(ctx, "users", {
+			const userId = await wrapDb(ctx).db.insert("users", {
 				email: " ALICE@EXAMPLE.COM ",
 				username: "alice",
 			});

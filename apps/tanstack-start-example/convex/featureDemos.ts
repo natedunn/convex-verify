@@ -1,6 +1,8 @@
-import { mutation, query } from "./_generated/server";
+import { query } from "./_generated/server";
+import { mutation } from "./functions";
 import { v } from "convex/values";
-import { dangerouslyPatch, insert, patch, verify } from "./verify";
+import schema from "./schema";
+import { verify } from "./verify";
 
 export const listDefaultProfiles = query({
 	args: {},
@@ -14,8 +16,8 @@ export const createDefaultProfile = mutation({
 		label: v.string(),
 	},
 	handler: async (ctx, args) => {
-		const id = await insert(ctx, "defaultProfiles", args);
-		return ctx.db.get(id);
+		const id = await ctx.db.insert("defaultProfiles", args);
+		return ctx.db.get("defaultProfiles", id);
 	},
 });
 
@@ -23,8 +25,15 @@ export const previewDefaultProfile = mutation({
 	args: {
 		label: v.string(),
 	},
-	handler: async (_ctx, args) => {
-		return verify.defaultValues("defaultProfiles", args);
+	handler: async (ctx, args) => {
+		// Applies the column rules without writing anything.
+		return verify.columns({
+			ctx,
+			tableName: "defaultProfiles",
+			operation: "insert",
+			schema,
+			data: args,
+		});
 	},
 });
 
@@ -41,8 +50,8 @@ export const createUniqueEmailUser = mutation({
 		label: v.string(),
 	},
 	handler: async (ctx, args) => {
-		const id = await insert(ctx, "uniqueEmailUsers", args);
-		return ctx.db.get(id);
+		const id = await ctx.db.insert("uniqueEmailUsers", args);
+		return ctx.db.get("uniqueEmailUsers", id);
 	},
 });
 
@@ -60,8 +69,8 @@ export const createUniquePairEntry = mutation({
 		teamSlug: v.string(),
 	},
 	handler: async (ctx, args) => {
-		const id = await insert(ctx, "uniquePairEntries", args);
-		return ctx.db.get(id);
+		const id = await ctx.db.insert("uniquePairEntries", args);
+		return ctx.db.get("uniquePairEntries", id);
 	},
 });
 
@@ -79,8 +88,8 @@ export const createProtectedDoc = mutation({
 		body: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		const id = await insert(ctx, "protectedDocs", args);
-		return ctx.db.get(id);
+		const id = await ctx.db.insert("protectedDocs", args);
+		return ctx.db.get("protectedDocs", id);
 	},
 });
 
@@ -92,16 +101,22 @@ export const safePatchProtectedDoc = mutation({
 		body: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		const filtered = await verify.protectedColumns("protectedDocs", {
+		const current = await ctx.db.get("protectedDocs", args.id);
+		const sent = {
 			title: args.title,
 			body: args.body,
-			...(args.ownerId ? { ownerId: args.ownerId } : {}),
-		});
+			// Only a real change of ownerId is sent, so the frozen rule has something to refuse.
+			...(args.ownerId && args.ownerId !== current?.ownerId ? { ownerId: args.ownerId } : {}),
+		};
 
-		await patch(ctx, "protectedDocs", args.id, filtered);
+		// Throws COLUMN_RULE_ERROR when `sent` changes ownerId: it's frozen.
+		// The cast only stands in for untyped input, to show the runtime check. Without
+		// it, TypeScript refuses the call (ownerId is typed FrozenColumnBlocked). Don't
+		// cast around that error in app code.
+		await ctx.db.patch("protectedDocs", args.id, sent as { title: string; body?: string });
 		return {
-			filtered,
-			doc: await ctx.db.get(args.id),
+			sent,
+			doc: await ctx.db.get("protectedDocs", args.id),
 		};
 	},
 });
@@ -114,12 +129,12 @@ export const dangerousPatchProtectedDoc = mutation({
 		body: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		await dangerouslyPatch(ctx, "protectedDocs", args.id, {
+		await ctx.dangerouslyPatch("protectedDocs", args.id, {
 			title: args.title,
 			body: args.body,
 			...(args.ownerId ? { ownerId: args.ownerId } : {}),
 		});
 
-		return ctx.db.get(args.id);
+		return ctx.db.get("protectedDocs", args.id);
 	},
 });
