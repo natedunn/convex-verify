@@ -17,7 +17,7 @@ function assertGoodConfigs() {
 				to: 'posts',
 				linkColumn: 'authorProfileId',
 				copy: { username: 'authorUsername', avatarUrl: 'authorAvatarUrl' },
-				onDelete: { set: { authorUsername: '[deleted user]' } },
+				onDelete: { set: { authorUsername: '[deleted user]', authorAvatarUrl: undefined } },
 			},
 			// A self-link, a join table, and a column that can be null.
 			{ from: 'comments', to: 'comments', linkColumn: 'parentCommentId', onDelete: 'cascade' },
@@ -133,6 +133,20 @@ function assertBadConfigs() {
 				// 'this value doesn't fit "authorUsername": its type is different'
 				// @ts-expect-error
 				onDelete: { set: { authorUsername: 42 } },
+			},
+		],
+	});
+
+	verifyConfig(schema, {
+		links: [
+			{
+				from: 'profiles',
+				to: 'posts',
+				linkColumn: 'authorProfileId',
+				copy: { username: 'authorUsername', avatarUrl: 'authorAvatarUrl' },
+				// '"set" must list every copy. Say what "authorAvatarUrl" holds after the delete: a value, or undefined to empty it'
+				// @ts-expect-error
+				onDelete: { set: { authorUsername: '[deleted user]' } },
 			},
 		],
 	});

@@ -455,7 +455,7 @@ export const { wrapDb, verify } = verifyConfig(schema, {
 			to: "posts",
 			linkColumn: "authorProfileId",
 			copy: { username: "authorUsername", avatarUrl: "authorAvatarUrl" },
-			onDelete: { set: { authorUsername: "[deleted user]" } },
+			onDelete: { set: { authorUsername: "[deleted user]", authorAvatarUrl: undefined } },
 		},
 		{ from: "posts", to: "comments", linkColumn: "postId", onDelete: "cascade" },
 		{ from: "comments", to: "comments", linkColumn: "parentCommentId", onDelete: "cascade" },
@@ -502,7 +502,7 @@ Inserting a row whose link points at a row that doesn't exist throws `LINK_TARGE
 | --------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `"cascade"`     | Deleted too, and then their own links' `onDelete` runs                                                               |
 | `"block"`       | The whole delete is refused while any exist (`LINK_DELETE_BLOCKED`)                                                  |
-| `{ set: {…} }`  | Kept. The link column and its copies are emptied, except the copies you list, which get your value (`{ set: {} }` lists none) |
+| `{ set: {…} }`  | Kept. The link column is emptied, and each copy gets the value you list. `set` must list every copy: `undefined` empties it |
 
 - **A delete continues only through rows that are deleted.** Above, deleting a profile keeps its posts, so their comments stay. Deleting a post deletes its comments, and the replies to them.
 - **A row reached through two links:** `"block"` wins over `"cascade"`, which wins over `set`.
@@ -510,6 +510,37 @@ Inserting a row whose link points at a row that doesn't exist throws `LINK_TARGE
 - **It's all or nothing.** The whole delete is planned before anything is written, so a refused delete changes nothing, even when you catch the error.
 
 There's no `dangerouslyDelete`: a delete that skips its links is how broken links appear.
+
+### Keeping data after a delete
+
+`set` writes only the values you list, so a link can't keep the author's real name once the profile is gone. That's on purpose: a copy always matches its source, so a copy with no source is a mistake the audits can find. When you want to keep data, use the primitive that says what you mean:
+
+| You want                                                                  | Use                                                                                       |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| The value as it was when the row was written, like a name on an invoice    | A normal column you fill in yourself. Links never touch it, and it doesn't follow renames |
+| The author's name to stay on their posts after they leave                 | Don't delete the profile: deactivate it. The link stays, so the copies still follow it    |
+| The profile deleted, and the name kept                                     | Save the name to a normal column, then delete, in the same mutation                       |
+
+```ts
+// Deactivate instead of deleting: the posts keep the name, and lose the avatar.
+await ctx.db.patch("profiles", profileId, { deactivatedAt: Date.now(), avatarUrl: undefined });
+```
+
+To make sure nobody deletes a profile that still has posts, give the link `onDelete: "block"`.
+
+```ts
+// Keep the name in a normal column (formerAuthorName: v.optional(v.string())), then delete.
+const posts = await ctx.db
+	.query("posts")
+	.withIndex("by_author", (q) => q.eq("authorProfileId", profileId))
+	.collect();
+for (const post of posts) {
+	await ctx.db.patch("posts", post._id, { formerAuthorName: post.authorUsername });
+}
+await ctx.db.delete("profiles", profileId);
+```
+
+It's one mutation, so if the delete is refused, the names aren't saved either.
 
 ### Many-to-many
 
@@ -583,6 +614,8 @@ export const fillPostCopies = migrations.define({
 ```
 
 A copy you've just added to the schema has to be `v.optional(...)` until this has run.
+
+**Changing a `set` value later,** say from `"[deleted user]"` to `"[removed]"`? Rows deleted before still hold the old value, so `findStale` reports them and `repairCopies` empties them. To give them the new value, rewrite it in a migration with `ctx.dangerouslyPatch(table, id, value, { skipAllRules: true })`.
 
 ---
 

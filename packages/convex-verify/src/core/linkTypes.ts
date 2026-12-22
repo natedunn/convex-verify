@@ -223,12 +223,23 @@ type CheckOnDelete<DM extends GenericDataModel, OD, F extends Tables<DM>, T exte
 							? St[K]
 							: ConfigError<`this value doesn't fit "${K & string}": its type is different`>
 						: ConfigError<`"${K & string}" isn't one of this link's copy columns. "set" can only set: ${CopiedInto<E> & string}`>;
+				} & {
+					// Every copy is listed, so nothing is emptied or kept without the config saying so.
+					[K in Exclude<CopiedInto<E>, keyof St>]: ConfigError<`"set" must list every copy. Say what "${K}" holds after the delete: a value, or undefined to empty it`>;
 				};
 			}
 		: ConfigError<`onDelete "set" clears "${C}", so it must be optional: v.optional(v.id("${F}")). Otherwise use "cascade" or "block".`>
 	: OD extends "cascade" | "block"
 		? OD
 		: ConfigError<`onDelete is "cascade", "block" or { set: { ... } }`>;
+
+/**
+ * Every column name in the schema as a possible copy source, for suggestions.
+ * Built once and shared by every table: when each table had its own, every
+ * link in the config built a type with one key per column in the schema, and
+ * suggestions in a 600-link config took about twice as long.
+ */
+type CopySourceKeys<DM extends GenericDataModel> = { [S in AnyColumn<DM>]?: string };
 
 /**
  * What the editor suggests: one member per `to` table. TypeScript only reads
@@ -250,12 +261,13 @@ type SuggestLink<DM extends GenericDataModel> = {
 		 * directly. For a value that should stay put (say, the author's name when
 		 * the post was written), use a normal column that isn't listed here.
 		 */
-		copy?: { [S in AnyColumn<DM>]?: NonIdColumns<DM, T, Cols<DM, T>> };
+		copy?: CopySourceKeys<DM> | { [fromColumn: string]: NonIdColumns<DM, T, Cols<DM, T>> };
 		/**
 		 * What happens to the `to` rows when their `from` row is deleted:
 		 * `"cascade"` deletes them too, and their own links run next; `"block"`
 		 * refuses the delete while any exist; `{ set: { ... } }` keeps them, empties
-		 * `linkColumn` and its copies, and gives the copies you list a value.
+		 * `linkColumn`, and gives each copy the value you list: every copy must be
+		 * listed, with `undefined` to empty it.
 		 */
 		onDelete: "cascade" | "block" | { set: { [D in Cols<DM, T>]?: unknown } };
 		/** Refuse a change that reaches more than this many `to` rows through this link. */

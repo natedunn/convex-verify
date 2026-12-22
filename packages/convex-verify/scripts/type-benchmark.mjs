@@ -56,7 +56,7 @@ ${Array.from({ length: tables }, (_, i) => table(i)).join("\n")}
 };
 
 const link = (i, tables) =>
-	`{ from: "t${(i + 1) % tables}", to: "t${i}", linkColumn: "ref0", copy: { os0: "os1", s0: "os2" }, onDelete: { set: { os1: "gone" } } }`;
+	`{ from: "t${(i + 1) % tables}", to: "t${i}", linkColumn: "ref0", copy: { os0: "os1", s0: "os2" }, onDelete: { set: { os1: "gone", os2: undefined } } }`;
 
 /** What any Convex app does: a db typed by the schema, and a write. */
 const convexSource = `import type { DataModelFromSchemaDefinition, GenericMutationCtx } from "convex/server";

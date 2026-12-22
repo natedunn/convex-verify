@@ -29,7 +29,7 @@ const blog = verifyConfig(schema, {
 			to: "posts",
 			linkColumn: "authorProfileId",
 			copy: { username: "authorUsername", avatarUrl: "authorAvatarUrl" },
-			onDelete: { set: { authorUsername: "[deleted user]" } },
+			onDelete: { set: { authorUsername: "[deleted user]", authorAvatarUrl: undefined } },
 		},
 		{
 			from: "profiles",
@@ -249,7 +249,7 @@ describe("links: onDelete", () => {
 		const [nates] = await all(t, "posts");
 		expect(nates).toMatchObject({ title: "N", authorUsername: "[deleted user]" });
 		expect(nates).not.toHaveProperty("authorProfileId");
-		expect(nates).not.toHaveProperty("authorAvatarUrl"); // not listed in `set`, so emptied
+		expect(nates).not.toHaveProperty("authorAvatarUrl"); // set to undefined, so emptied
 
 		// Nate's comment went, and so did Alice's reply to it.
 		const comments = await all(t, "comments");
@@ -575,6 +575,7 @@ describe("links: config checks at runtime", () => {
 		["the same link twice", { links: [link, link] }, /two links use posts\.authorProfileId/],
 		["one copy column for two sources", { links: [{ ...link, copy: { ...copy, bio: "authorUsername" } }] }, /copy of two columns/],
 		["a set column that isn't a copy", { links: [{ ...link, onDelete: { set: { title: "x" } } }] }, /"title" isn't one/],
+		["a set that leaves a copy out", { links: [{ ...link, copy: { ...copy, avatarUrl: "authorAvatarUrl" }, onDelete: { set: { authorUsername: "x" } } }] }, /must list every copy\. Say what "authorAvatarUrl" holds/],
 		["a rule on a copy", { links: [{ ...link, copy }], columns: { posts: { authorUsername: { value: "x" } } } }, /can't have a rule in "columns"/],
 		["a copy in a unique index", { links: [{ ...link, copy }], uniqueRow: { posts: ["by_authorUsername_slug"] } }, /can't be part of a uniqueness rule/],
 		["a copy of a copy", { links: [{ ...link, copy }, { from: "posts", to: "comments", linkColumn: "postId", copy: { authorUsername: "authorUsername" }, onDelete: "cascade" }] }, /is itself a copy/],

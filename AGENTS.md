@@ -84,7 +84,7 @@ Links (`links: [{ from, to, linkColumn, copy?, onDelete, maxDependents? }]`):
 
 - Everything is planned before anything is written (`planChange`, `planDelete`), so a refused change leaves nothing behind even when the caller catches the error. Keep it that way.
 - Copy writes skip the `to` table's rules on purpose (the row wasn't edited). They carry a mark (`markedCopyWrite`, like the escape hatches) so the verified db lets them through.
-- Clearing a link empties all its copies; `onDelete: { set }` then sets the ones it lists. The audits rely on that.
+- Clearing a link empties all its copies. `onDelete: { set }` must list every copy (a type error and a `LINK_CONFIG_ERROR` otherwise), with `undefined` to empty one, so nothing is kept or emptied without the config saying so. The audits rely on that: a copy on an empty link must be empty or its `set` value. Keeping data after a delete is a normal column or deactivating instead, never a copy.
 - Triggers hold a lock while they run a write, so linked rows can't be written through them from inside it: that deadlocks. `wrapDb(ctx, { triggers })` registers a trigger on every `from` table that applies the plan once the lock is free. Other triggers can run in between, so it reads the planned rows again first (`refresh`).
 - `repairCopies` returns nothing: the migrations component patches the row with whatever `migrateOne` returns.
 - Type errors use `ConfigError<"message">`, an object type, because a string message collapses to `never` against the value the user wrote. `const L` in `verifyConfig` must have no default, or suggestions disappear.

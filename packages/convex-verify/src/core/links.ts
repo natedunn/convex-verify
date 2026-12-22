@@ -130,6 +130,13 @@ const compileLinks = (
 					configError(`onDelete "set" on ${to}.${linkColumn} can only set its own copy columns, and "${column}" isn't one.`);
 				}
 			}
+			for (const [, destination] of copy) {
+				if (!(destination in onDelete.set)) {
+					configError(
+						`onDelete "set" on ${to}.${linkColumn} must list every copy. Say what "${destination}" holds after the delete: a value, or undefined to empty it.`,
+					);
+				}
+			}
 		} else if (onDelete !== 'cascade' && onDelete !== 'block') {
 			configError(`the link on ${to}.${linkColumn} needs an onDelete: "cascade", "block" or { set: { ... } }.`);
 		}
@@ -485,10 +492,9 @@ export const buildLinks = (
 		return plan;
 	};
 
-	/** What a `{ set }` link writes: no link, the values it lists, and its other copies emptied. */
+	/** What a `{ set }` link writes: no link, and the value it lists for each copy (`undefined` empties it). */
 	const clearedValues = (link: Link): Data => ({
 		[link.linkColumn]: undefined,
-		...Object.fromEntries(link.copy.map(([, column]) => [column, undefined])),
 		...(typeof link.onDelete === 'object' ? link.onDelete.set : {}),
 	});
 
