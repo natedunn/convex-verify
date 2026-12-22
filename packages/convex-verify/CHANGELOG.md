@@ -1,3 +1,24 @@
+# [2.0.0](https://github.com/natedunn/convex-verify/compare/v1.2.2...v2.0.0) (2026-12-22)
+
+
+### Features
+
+* convex-verify 2.0, with a verified ctx.db, column rules, links, replace and a duplicate audit ([#16](https://github.com/natedunn/convex-verify/issues/16)) ([bc42636](https://github.com/natedunn/convex-verify/commit/bc42636d88bf9dd5d121533ebbf1deb309c6b135))
+
+
+### BREAKING CHANGES
+
+* Writes go through `ctx.db`. `verifyConfig` returns `{ wrapDb, verify, config }`: wrap the ctx once (see the README's Quick Start) and write with `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. The `insert(ctx, …)`, `patch(ctx, …)` and `dangerouslyPatch(ctx, …)` helpers are removed; the escape hatches are `ctx.dangerouslyInsert`, `ctx.dangerouslyPatch` and `ctx.dangerouslyReplace`. Upgrade guide: https://github.com/natedunn/convex-verify#upgrading-from-1x
+* `defaultValues` and `protectedColumns` are replaced by `columns`: `{ status: { value: "draft" } }` for a default and `{ authorId: { frozen: true } }` for a protected column. `verify.defaultValues` is now `verify.columns`, and `verify.protectedColumns` is removed.
+* A blocked column throws a `COLUMN_RULE_ERROR` instead of being silently dropped from a patch. Stop sending the column, or use `ctx.dangerouslyPatch()`.
+* A column's default now also applies when the caller passes `undefined` explicitly, like a JavaScript default parameter.
+* `onFail` is removed. Catch the uniqueness `ConvexError` and read `tableName`, `index`, `column` or `columns`, and `existingId` from its `data`.
+* `identifiers` is removed from `uniqueRow` and `uniqueColumn`. `uniqueColumn` entries are plain index names, and on a patch only the patched row counts as the same document.
+* `uniqueColumn` only takes one-field indexes and `uniqueRow` only takes indexes with two or more fields. The checked fields come from the index definition, not the index name, and `by_id` and `by_creation_time` are rejected. Run `verify.findViolations` on each unique index to find duplicates that 1.x let in: a write that touches them now fails.
+* Writes must name the table (`ctx.db.patch("posts", id, value)`): the id-only forms throw, and an id from another table throws `ID_TABLE_MISMATCH_ERROR`.
+* Extensions also run on `replace`, with `operation: "replace"`. A switch over `operation` needs a `"replace"` case.
+* The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig`, `uniqueColumnConfig`) are removed, and so are the types `OnFailArgs`, `OnFailCallback`, `DefaultValuesConfigData`, `DefaultValuesConfigInput`, `ProtectedColumnsConfigData`, `ExtractDefaultValuesConfig`, `ExtractProtectedColumnsConfig`, `OptionalKeysForTable`, `ProtectedKeysForTable`, `DefaultValuesVerifyFn`, `ProtectedColumnsVerifyFn`, `IndexConfigBaseOptions` and `UniqueColumnConfigOptions`.
+
 ## [1.2.2](https://github.com/natedunn/convex-verify/compare/v1.2.1...v1.2.2) (2026-04-07)
 
 
