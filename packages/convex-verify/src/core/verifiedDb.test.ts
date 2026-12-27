@@ -25,27 +25,28 @@ const errorOf = (promise: Promise<unknown>) =>
 const fn = <Args extends Record<string, unknown>>(name: string) =>
 	makeFunctionReference<"mutation", Args>(`verifiedFunctions:${name}`);
 
+/** posts: the extension sets updatedAt (callers can't), and orgId is locked. */
+const setUpdatedAt = createExtension(schema, (input) =>
+	input.tableName === "posts" ? { ...input.data, updatedAt: 1 } : input.data,
+);
+
 const postRules = () =>
 	verifyConfig(schema, {
-		columns: {
-			posts: {
-				status: { value: "draft" },
-				orgId: { frozen: true },
-				updatedAt: { value: () => 1, managedByConfigOnly: true },
-			},
-		},
+		protectFromCaller: { posts: ["updatedAt"] },
+		lockAfterInsert: { posts: ["orgId"] },
 		uniqueColumn: { users: ["by_email"] },
+		extensions: [setUpdatedAt],
 	});
 
 describe("wrapDb: ctx.db runs the rules", () => {
-	it("fills values on insert and refuses blocked columns on insert, patch and replace", async () => {
+	it("runs extensions on insert and refuses blocked columns on insert, patch and replace", async () => {
 		const t = setup();
 		const { wrapDb } = postRules();
 
 		await t.run(async (rawCtx) => {
 			const ctx = wrapDb(rawCtx);
 			const id = await ctx.db.insert("posts", { title: "Hi", slug: "hi", authorId: "a", orgId: "o1" });
-			expect(await ctx.db.get("posts", id)).toMatchObject({ status: "draft", updatedAt: 1 });
+			expect(await ctx.db.get("posts", id)).toMatchObject({ updatedAt: 1 });
 
 			const managed = await errorOf(
 				ctx.db.insert("posts", { title: "x", slug: "x", authorId: "a", updatedAt: 5 } as any),
@@ -99,64 +100,40 @@ describe("wrapDb: ctx.db runs the rules", () => {
 			expect(await ctx.db.get("posts", id)).toBeNull();
 		});
 	});
-
-	it("checks writes an extension makes through ctx.db", async () => {
-		const t = setup();
-		const addAuthor = createExtension(schema, async (input) => {
-			if (input.tableName === "posts" && input.operation === "insert") {
-				await input.ctx.db.insert("users", { email: "dup@x.com", username: input.data.slug });
-			}
-			return input.data;
-		});
-		const { wrapDb } = verifyConfig(schema, {
-			uniqueColumn: { users: ["by_email"] },
-			extensions: [addAuthor],
-		});
-
-		await t.run(async (rawCtx) => {
-			const ctx = wrapDb(rawCtx);
-			await ctx.db.insert("posts", { title: "One", slug: "one", authorId: "a" });
-			const error = await errorOf(ctx.db.insert("posts", { title: "Two", slug: "two", authorId: "a" }));
-			expect(error?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
-		});
-	});
 });
 
 describe("wrapDb: ctx.dangerously*", () => {
-	it("lifts managed and frozen for that write only, and still runs uniqueness checks", async () => {
+	it("skip lifts the rules it names for that write only, and the rest still run", async () => {
 		const t = setup();
 		const { wrapDb } = postRules();
 
 		await t.run(async (rawCtx) => {
 			const ctx = wrapDb(rawCtx);
-			const id = await ctx.dangerouslyInsert("posts", {
-				title: "Imported",
-				slug: "imported",
-				authorId: "a",
-				orgId: "o1",
-				updatedAt: 42,
-			});
+			const id = await ctx.dangerouslyInsert(
+				"posts",
+				{ title: "Imported", slug: "imported", authorId: "a", orgId: "o1", updatedAt: 42 },
+				{ skip: ["protectFromCaller", "extensions"] },
+			);
 			expect(await ctx.db.get("posts", id)).toMatchObject({ updatedAt: 42 });
 
-			await ctx.dangerouslyPatch("posts", id, { orgId: "o2" });
-			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o2" });
+			await ctx.dangerouslyPatch("posts", id, { orgId: "o2" }, { skip: ["lockAfterInsert"] });
+			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o2", updatedAt: 1 });
 
-			await ctx.dangerouslyReplace("posts", id, {
-				title: "Restored",
-				slug: "imported",
-				authorId: "a",
-				orgId: "o3",
-				updatedAt: 7,
-			});
+			await ctx.dangerouslyReplace(
+				"posts",
+				id,
+				{ title: "Restored", slug: "imported", authorId: "a", orgId: "o3", updatedAt: 7 },
+				{ skip: ["protectFromCaller", "lockAfterInsert", "extensions"] },
+			);
 			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o3", updatedAt: 7 });
 
 			// The next normal write is checked again.
-			const frozen = await errorOf(ctx.db.patch("posts", id, { orgId: "o4" } as any));
-			expect(frozen?.code).toBe("COLUMN_RULE_ERROR");
+			const locked = await errorOf(ctx.db.patch("posts", id, { orgId: "o4" } as any));
+			expect(locked?.code).toBe("COLUMN_RULE_ERROR");
 
 			await ctx.db.insert("users", { email: "a@x.com", username: "a" });
 			const duplicate = await errorOf(
-				ctx.dangerouslyInsert("users", { email: "a@x.com", username: "b" }),
+				ctx.dangerouslyInsert("users", { email: "a@x.com", username: "b" }, { skip: ["extensions"] }),
 			);
 			expect(duplicate?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
 		});
@@ -170,7 +147,7 @@ describe("wrapDb: ctx.dangerously*", () => {
 			const { dangerouslyPatch } = wrapDb(rawCtx);
 			const error = await errorOf(
 				Promise.resolve().then(() =>
-					dangerouslyPatch("posts", "x" as GenericId<"posts">, { orgId: "o" }),
+					dangerouslyPatch("posts", "x" as GenericId<"posts">, { orgId: "o" }, { skip: ["lockAfterInsert"] }),
 				),
 			);
 			expect(error?.message).toContain("as a method of ctx");
@@ -187,13 +164,8 @@ describe("wrapDb: ctx.dangerously* with { skipAllRules: true }", () => {
 			return input.data;
 		});
 		const { wrapDb } = verifyConfig(schema, {
-			columns: {
-				posts: {
-					status: { value: "draft" },
-					orgId: { frozen: true },
-					updatedAt: { value: () => 1, managedByConfigOnly: true },
-				},
-			},
+			protectFromCaller: { posts: ["updatedAt"] },
+			lockAfterInsert: { posts: ["orgId"] },
 			uniqueColumn: { users: ["by_email"] },
 			extensions: [countRuns],
 		});
@@ -206,10 +178,8 @@ describe("wrapDb: ctx.dangerously* with { skipAllRules: true }", () => {
 				{ title: "Raw", slug: "raw", authorId: "a", orgId: "o1", updatedAt: 42 },
 				skipAllRules,
 			);
-			// No status filled in, and updatedAt kept as passed.
-			const inserted = await ctx.db.get("posts", id);
-			expect(inserted?.status).toBeUndefined();
-			expect(inserted?.updatedAt).toBe(42);
+			// updatedAt kept as passed.
+			expect((await ctx.db.get("posts", id))?.updatedAt).toBe(42);
 
 			await ctx.dangerouslyPatch("posts", id, { orgId: "o2" }, skipAllRules);
 			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "o2", updatedAt: 42 });
@@ -270,7 +240,6 @@ describe("wrapDb inside a custom mutation, with Triggers outside", () => {
 			expect(await ctx.db.get("posts", id)).toMatchObject({
 				title: "Replaced",
 				orgId: "o2",
-				status: "draft",
 				updatedAt: 1,
 			});
 			const comments = await ctx.db
@@ -297,9 +266,7 @@ describe("wrapDb inside a custom mutation, with Triggers outside", () => {
 		})) as GenericId<"posts">;
 
 		await t.run(async (ctx) => {
-			const post = await ctx.db.get("posts", id);
-			expect(post?.status).toBeUndefined();
-			expect(post?.updatedAt).toBe(42);
+			expect((await ctx.db.get("posts", id))?.updatedAt).toBe(42);
 			const comments = await ctx.db
 				.query("comments")
 				.withIndex("by_post", (q) => q.eq("postId", id))

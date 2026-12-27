@@ -4,7 +4,7 @@ Guidance for coding agents (Claude Code, Codex, Antigravity and others) working 
 
 ## Project Overview
 
-convex-verify is a TypeScript library for type-safe verification and validation of Convex database operations. It provides a plugin-based system to validate, transform, and constrain data during `insert` and `patch` operations on Convex databases.
+convex-verify is a TypeScript library that checks Convex writes for data integrity: column rules, unique rows and columns, and links between tables, declared once and typed from the schema. `ctx.db` refuses a write that breaks a rule, `verify.*` checks without writing, and the app's extensions are the only code that changes the data being written.
 
 ## Commands
 
@@ -36,12 +36,12 @@ cd packages/convex-verify && pnpm vitest run src/plugins/uniqueRowConfig.test.ts
 
 ### Core Concepts
 
-The library uses a **two-phase execution model** for database operations:
+convex-verify is a **data integrity checker**: a rule refuses a write or reports a problem, and never writes data on the caller's behalf. The data a write stores is what the caller passed, plus what the app's **extensions** return. Extensions are the one exception, the only place data gets written, and the app writes them. Keep this line (decided 2026-12-27, for 3.0):
 
-1. **Transform Phase** - Modifies data before validation (column rules, custom extensions)
-2. **Validate Phase** - Checks data without modifying it (uniqueness constraints)
+- Don't add a rule that fills a value, writes another row, or applies across the board by inference (auto-linking every `v.id` column was rejected: blanket rules have consequences nobody chose). A feature that writes for the user needs the user to ask for it.
+- `verify.*` checks never write: dry runs, direct uniqueness checks and audits.
 
-The main entry point is `verifyConfig()`, which returns `wrapDb`: it wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch`, `ctx.db.replace` and `ctx.db.delete` run the rules, and adds the escape hatches `ctx.dangerously*` (which take `{ skipAllRules: true }` to skip everything). There are no `insert(ctx, ...)` helpers: they were removed in 2.0 so there is one way to write.
+The main entry point is `verifyConfig()`, which returns `{ wrapDb, verify }`. `wrapDb` wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch`, `ctx.db.replace` and `ctx.db.delete` run the rules, and adds the escape hatches `ctx.dangerously*`. There are no `insert(ctx, ...)` helpers (removed in 2.0) and no `config` return value (removed in 3.0).
 
 Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUMN_RULE_ERROR`) that names the rule and the escape hatch.
 
@@ -49,48 +49,48 @@ Rules throw, they never strip: a column a rule blocks is a `ConvexError` (`COLUM
 
 The package lives in `packages/convex-verify/`; `apps/tanstack-start-example/` is a demo app.
 
+- **`src/index.ts`** - The only entry point
 - **`src/core/`** - Everything the package ships
-  - `verifyConfig.ts` - Main factory: returns `wrapDb`, `verify`, `config`
-  - `builtins.ts` - Built-ins: column rules (`applyColumnRules`), `uniqueRow`, `uniqueColumn`
-  - `plugin.ts` - Extension system (`createExtension`, `runExtensions`)
-  - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the table-name check and the `ctx.dangerously*` escape hatches
+  - `verifyConfig.ts` - Main factory: `runRules` (the pipeline, in write or dry-run mode), `wrapDb`, `verify`
+  - `builtins.ts` - Built-ins: the column rules (`checkCallerColumns`, `carryLockedColumns`, `checkLockedAfterExtensions`) and the uniqueness checkers (`buildUniqueRowChecker`, `buildUniqueColumnChecker`)
+  - `plugin.ts` - Extensions (`createExtension`, `runExtensions`)
+  - `verifiedDb.ts` - Runtime pieces of `wrapDb`: the skip marks, `parseSkip`, the table-name check and the `ctx.dangerously*` escape hatches
   - `findViolations.ts` - `verify.findViolations`: the read-only, paginated uniqueness audit
-  - `links.ts` - `links` at runtime: config checks, filling copies, planning and applying what a change or delete does to linked rows
+  - `links.ts` - `links` at runtime: config checks, the target check on writes and the check on deletes
   - `linkTypes.ts` - The type checks and editor suggestions for `links`
-  - `linkAudits.ts` - `verify.findStale`, `verify.findBrokenLinks`, `verify.repairCopies`
+  - `linkAudits.ts` - `verify.findBrokenLinks`
   - `types.ts` - TypeScript types and type extraction helpers
 
-- **`src/utils/`** - Shared utilities
+- **`src/utils/`** - Shared utilities (not exported)
   - `helpers.ts` - Index and column data utilities (reads index fields from the schema)
 
-The test files in `src/core/` and `src/plugins/` test the built-ins through `verifyConfig` (`columns.test.ts` covers column rules). The old wrapper helpers (`uniqueRowConfig()` etc.) were removed.
+The test files in `src/core/` and `src/plugins/` test the built-ins through `verifyConfig`: `columnRules.test.ts` covers the column rules and escape hatches, `dryRun.test.ts` the dry runs.
 
 ### Execution order
 
-- `ctx.db.insert`: column rules → custom `extensions` → link copies filled → `uniqueRow` → `uniqueColumn` → inner `db.insert`
-- `ctx.db.patch`: column rules → `extensions` → frozen check (an extension can't set a frozen column) → link copies filled → `uniqueRow` → `uniqueColumn` → plan linked rows → inner `db.patch(tableName, id, value)` → linked rows
-- `ctx.db.replace`: load the stored doc → column rules (frozen columns carried over) → `extensions` → frozen check (compares values) → link copies filled → `uniqueRow` → `uniqueColumn` → plan linked rows → inner `db.replace(tableName, id, value)` → linked rows
-- `ctx.db.delete`: plan every link's `onDelete` → inner `db.delete(tableName, id)` → linked rows
-- `ctx.dangerouslyInsert()` / `ctx.dangerouslyPatch()` / `ctx.dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
+Every write runs the same pipeline (`runRules`), then writes:
+
+- `ctx.db.insert` / `patch` / `replace`: `protectFromCaller` → `lockAfterInsert` on the caller's data (patch, replace) → replace only: locked columns carried over from the stored doc → `extensions` → `lockAfterInsert` on what they returned (patch, replace) → link targets checked (the link columns the write sets) → `uniqueRow` → `uniqueColumn` → inner `db.insert` / `db.patch(tableName, id, value)` / `db.replace(tableName, id, value)`
+- `ctx.db.delete`: the id's table, then each link that points at the table checks for rows pointing at the row → inner `db.delete(tableName, id)`
+- `ctx.dangerouslyInsert/Patch/Replace(..., { skip: [...] })`: the same, without the named rules (`RuleName`: `"protectFromCaller" | "lockAfterInsert" | "extensions" | "links" | "uniqueRow" | "uniqueColumn"`)
 - the same with `{ skipAllRules: true }`: straight to the inner db, none of the above
+- `verify.dryRunInsert/Patch/Replace`: the same pipeline in dry-run mode, which collects every error instead of throwing the first. An extension that throws a `ConvexError` stops it, as `EXTENSION_ERROR` (the checks after it need its data). `dryRunDelete` runs the delete checks.
 
-Column rules (`columns: { table: { column: { value?, managedByConfigOnly?, frozen? } } }`): `insert` fills plain values the caller left out and always writes `managedByConfigOnly` values; `patch` never fills plain values and rewrites `managedByConfigOnly` columns that aren't frozen. `replace` takes insert's input, fills values like insert, rewrites managed columns like patch, and carries frozen columns over from the stored doc (their `value` never runs again). Value functions get a read-only ctx (`auth`, `db.get`/`query`/`normalizeId`/`system`).
+Column rules are two lists, `protectFromCaller: { table: [cols] }` and `lockAfterInsert: { table: [cols] }`, and they combine: a column in both is set by an extension on insert and never changes. Protected: callers can't pass it on any write (insert and replace count `undefined` as left out; a patch counts the key). Locked: set on insert; a patch can't touch it, even as `undefined`; a replace carries it over and refuses it from the caller, even unchanged; an extension can't set it on a patch or change it on a replace (compared with `sameConvexValue`). A replace removes a protected column that isn't locked unless an extension writes it. The 2.x `columns` (`value`, `managedByConfigOnly`, `frozen`) is removed: `verifyConfig` throws on it, and its type is a `ConfigError` that says what replaced it.
 
-Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition. On insert every matching row conflicts; on patch and replace only the written row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through. A conflict's `ConvexError` data carries `tableName`, `index`, `column`/`columns` and `existingId` (`UniqueColumnConflict` / `UniqueRowConflict`); there is no `onFail` callback.
+Uniqueness: `uniqueColumn` takes one-field index names, `uniqueRow` takes indexes with two or more fields (a name, or `{ index, queryExistingWithNullish }`). The checked fields come from the index definition, and a wrong shape throws when `verifyConfig` runs. On insert every matching row conflicts; on patch and replace only the written row (by `_id`) is the same document. There is no `identifiers` option: it was removed in 2.0 because it let duplicates through. A conflict's data always carries `tableName`, `index`, `column`/`columns` and `existingId` (`UniqueColumnConflict` / `UniqueRowConflict`); there is no `onFail` callback. `verify.uniqueColumn` / `verify.uniqueRow` (only when configured) take a reader ctx and partial data, and return `CheckResult` (`{ ok: true }` or `{ ok: false, errors }`), with a wrong-table id as an error in the result.
 
-Verified db: `wrapDb(ctx, { triggers? })` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace }`. Its `db` runs the pipeline above, writing through the original `ctx.db`; extensions and value functions get a ctx whose `db` is the verified one. Writes must name the table (id-only forms throw). The escape hatches call `this.db` (the outermost `ctx.db`, so Triggers still fire) with a copy of the value marked in one of two private WeakSets; the verified db lifts `managedByConfigOnly`/`frozen` for a `dangerously` mark and writes straight through for a `skipAllRules` mark. The `skipAllRules` overloads take Convex's own input types. A wrapper that copies the value drops the mark, so the write goes through the rules instead. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests, and `src/__tests__/linksFunctions.ts` the same with links; `convex-helpers` is a devDependency only.
+Verified db: `wrapDb(ctx, { triggers? })` returns `{ ...ctx, db, dangerouslyInsert, dangerouslyPatch, dangerouslyReplace }`. Its `db` runs the pipeline above, writing through the original `ctx.db`. Writes must name the table (id-only forms throw). The escape hatches require their options argument (`parseSkip` throws on none, both, or an unknown rule) and call `this.db` (the outermost `ctx.db`, so Triggers still fire) with a copy of the value marked in a private WeakMap with its skip set (or `'all'`). A wrapper that copies the value drops the mark, so the write goes through every rule instead. The `skipAllRules` overloads take Convex's own input types; the `skip` overloads type the value with only the named column rules lifted. There's no `dangerouslyDelete`. `VerifiedDatabaseWriter` carries uncallable overloads (`this: ConvexCompatibilityOnly`) with Convex's signatures, so a verified ctx is assignable to Convex's `MutationCtx` and to convex-helpers Triggers. `src/__tests__/verifiedFunctions.ts` defines real custom mutations with Triggers for the tests, and `src/__tests__/linksFunctions.ts` the same with links; `convex-helpers` is a devDependency only.
 
-Links (`links: [{ from, to, linkColumn, copy?, onDelete, maxDependents? }]`):
+Links (`links: [{ from, to, linkColumn }]`):
 
-- Everything is planned before anything is written (`planChange`, `planDelete`), so a refused change leaves nothing behind even when the caller catches the error. Keep it that way.
-- Copy writes skip the `to` table's rules on purpose (the row wasn't edited). They carry a mark (`markedCopyWrite`, like the escape hatches) so the verified db lets them through.
-- Clearing a link empties all its copies. `onDelete: { set }` must list every copy (a type error and a `LINK_CONFIG_ERROR` otherwise), with `undefined` to empty one, so nothing is kept or emptied without the config saying so. The audits rely on that: a copy on an empty link must be empty or its `set` value. Keeping data after a delete is a normal column or deactivating instead, never a copy.
-- Triggers hold a lock while they run a write, so linked rows can't be written through them from inside it: that deadlocks. `wrapDb(ctx, { triggers })` registers a trigger on every `from` table that applies the plan once the lock is free. Other triggers can run in between, so it reads the planned rows again first (`refresh`).
-- `repairCopies` returns nothing: the migrations component patches the row with whatever `migrateOne` returns.
+- Links only check; they never write a row. A write whose link column points at a missing row is `LINK_TARGET_MISSING`; deleting a row that rows still point at is `LINK_DELETE_BLOCKED`. Every link blocks deletes: `onDelete` was removed in 3.0 (`compileLinks` throws on it, and its type is a `ConfigError`), since `"allow"` only meant "don't check": rows meant to outlive their target aren't a link.
+- Copies, cascades, `onDelete: { set }` and `maxDependents` were removed on purpose (2026-12-23): writing rows for the user fought batching (a cascade must fit one mutation), Triggers (lock and ordering) and agents' own cleanup code, and an experiment found it no safer than plain code. Cleanup of dependents is the app's code; the link checks it happened. Don't add a feature that writes rows back without the user asking.
+- convex-helpers Triggers run after the write, so a trigger can't clean up before the delete check. The docs say to clean up in the mutation.
 - Type errors use `ConfigError<"message">`, an object type, because a string message collapses to `never` against the value the user wrote. `const L` in `verifyConfig` must have no default, or suggestions disappear.
-- Look a link up with `Lookup<LinksByTable<L>, T>`, never `keyof LinksByTable<L>`: TypeScript recomputes `keyof` per use for a map that renames its keys, which made 600 links hit its instantiation limit. `pnpm benchmark:types` measures 600 and 1,200 tables next to Convex alone. CI runs it with `--check`.
+- `pnpm benchmark:types` measures 600 and 1,200 tables with a link each, next to Convex alone. CI runs it with `--check`.
 
-Writes on one verified ctx run one at a time (`oneAtATime`), so two unique inserts in a `Promise.all` can't both pass. The db that extensions get is a separate one without the queue: an extension runs inside a write, so waiting would deadlock.
+Writes on one verified ctx run one at a time (`oneAtATime`), so two unique inserts in a `Promise.all` can't both pass. Reads aren't queued. Extensions get `{ auth, db }` with a read-only `db` (`get`, `query`, `normalizeId`, `system`), so they can't write, and can't deadlock the queue.
 
 Audit: `verify.findViolations(ctx, table, index, { ...paginationOpts, queryExistingWithNullish? })` is on `verify` even with an empty config. It takes any user index, on purpose: the audit runs before the rule exists, and types can't tell which indexes are meant to be unique, so the docs tell agents to audit only those. It calls `.paginate()` once (so once per Convex function) and returns Convex's own `PaginationResult`, with the violations as `page`: each row whose values equal an older row's, with `existingId` the oldest. The cursor is Convex's own, unwrapped. A page after the first looks up the oldest row of its first group (one extra read), so each page stands alone when `usePaginatedQuery` splits or re-runs it. Keep passing `splitCursor` and `pageStatus` through: `SplitRequired` means the page may be incomplete. Missing/`null` values are skipped unless `queryExistingWithNullish` (default: the index's `uniqueRow` entry). It only reports.
 
@@ -98,7 +98,7 @@ Migrations and `schemaValidation: false`: docs only, on purpose (README "Migrati
 
 Bulk writes: there is no `insertMany`, on purpose. A loop over `ctx.db.insert` in one mutation is already all or nothing and catches duplicates inside the batch, and Convex's own read limit (4,096 index reads per mutation) fails cleanly. The README's "Bulk writes" section has the per-row cost and a tested batch-and-reschedule recipe. Don't add a batch API unless the user asks for one.
 
-Custom extensions are made with `createExtension(schema, fn)`. `fn` gets `{ ctx, tableName, operation: "insert" | "patch" | "replace", patchId?, schema, data }` and returns the (possibly transformed) data. They run in array order, before the built-in uniqueness checks.
+Extensions are made with `createExtension(schema, fn)` (or `createExtension(fn)` for any table). `fn` gets `{ ctx: { auth, db }, tableName, operation: "insert" | "patch" | "replace", patchId?, schema, data }` and returns the (possibly transformed) data. They run in array order. On insert, `data` is typed as the whole document, but protected columns aren't in it until an extension writes them: `createExtension` can't see the config, and the docs say so. Extensions vs Triggers (README "Extensions or Triggers?"): an extension runs before the write and changes only that row; a Trigger runs after and may write other rows.
 
 Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, id, value)`); the id-only forms are kept by Convex only for backwards compatibility.
 
@@ -106,9 +106,9 @@ Use Convex's table-name db APIs (`ctx.db.get(table, id)`, `ctx.db.patch(table, i
 
 The library uses conditional types to modify input types based on configuration:
 - `MakeOptional<T, K>` - Makes keys K optional in T
-- `InsertInput` / `PatchInput` / `ReplaceInput` and their `Dangerous*` versions - What each write accepts, from `ValueKeysForTable`, `ManagedKeysForTable` and `FrozenKeysForTable`. They distribute over union tables.
-- Blocked columns stay in the input type as `ManagedColumnBlocked` / `FrozenColumnBlocked` (object types no value fits), not removed, so forwarded objects and spreads are type errors too
-- `ValidateVerifyConfig` checks the config exactly (unknown tables, columns and rule keys are errors) and types `extensions`
+- `WriteInput<S, VC, TN, Op, Skip>` and its `InsertInput` / `PatchInput` / `ReplaceInput` - What each write accepts, from `ProtectedKeysForTable` and `LockedKeysForTable`, minus the rules in `Skip`. Insert leaves protected columns optional; replace leaves protected and locked optional; patch is `Partial`. They distribute over union tables.
+- Blocked columns stay in the input type as `ProtectedColumnBlocked` / `LockedColumnBlocked` (object types no value fits), not removed, so forwarded objects and spreads are type errors too
+- `ValidateVerifyConfig` checks the config exactly (unknown tables, columns and rule keys are errors), types `extensions`, and turns removed keys (`columns`) into a `ConfigError` that says what replaced them
 
 Every `@ts-expect-error` in `verifyConfig.types.test.ts` must fail for its stated reason: when you add one, remove it once and read the error.
 
@@ -131,13 +131,10 @@ await t.run(async (rawCtx) => {
 
 ## Package Exports
 
-The package exports from these entry points (see `package.json` and `tsup.config.ts`):
-- `convex-verify` - All exports
-- `convex-verify/core` - `verifyConfig`, extensions and types
-- `convex-verify/utils` - Utilities
+One entry point, `convex-verify` (`src/index.ts`; see `package.json` and `tsup.config.ts`): `verifyConfig`, `createExtension` and the types. `convex-verify/core` and `convex-verify/utils` were removed in 3.0, with the plugin-era exports (`isExtension`, `runExtensions`, `ExtensionRecord`, `SchemaExtension`).
 
 ## Agent skill
 
-`packages/convex-verify/skills/convex-verify/` is the skill shipped to users' agents: `SKILL.md`, plus guides for a new project, an existing project and upgrading from 1.x. It ships in the npm package (`files`), and `skills.sh.json` points `npx skills add natedunn/convex-verify` at it.
+`packages/convex-verify/skills/convex-verify/` is the skill shipped to users' agents: `SKILL.md`, plus guides for a new project, an existing project and upgrading from 1.x or 2.x. It ships in the npm package (`files`), and `skills.sh.json` points `npx skills add natedunn/convex-verify` at it.
 
 When you change the public API, an error code or a behaviour, update the skill and the README in the same change. Every code block in the skill must typecheck against the current package: check new or changed ones in a scratch Convex app linked to the local build.

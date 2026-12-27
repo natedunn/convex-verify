@@ -68,11 +68,12 @@ function ProtectedColumnsPage() {
   return (
     <>
       <section className="card">
-        <h2>columns: frozen</h2>
+        <h2>lockAfterInsert</h2>
         <p className="muted">
-          <code>ownerId</code> is <code>{"{ frozen: true }"}</code>. A normal patch that tries to
-          change it is refused with an error that points to <code>dangerouslyPatch()</code>, which
-          changes it on purpose.
+          <code>ownerId</code> is in <code>lockAfterInsert</code>: set on insert, then nobody
+          changes it. A normal patch that tries to is refused with an error that points to{" "}
+          <code>{'dangerouslyPatch(..., { skip: ["lockAfterInsert"] })'}</code>, which changes it on
+          purpose.
         </p>
       </section>
 
@@ -284,7 +285,7 @@ function ProtectedDocEditor({
             </>
           ) : (
             <p className="muted">
-              Dangerous patch lifted the frozen rule. The current row above is live query data
+              Dangerous patch skipped lockAfterInsert. The current row above is live query data
               from Convex.
             </p>
           )}

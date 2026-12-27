@@ -49,23 +49,30 @@ export const normalizeSlugs = createExtension(schema, (input) => {
 	return input.data;
 });
 
+// The one place convex-verify writes data: an extension. New users and profiles
+// start as "pending", stamped with the time they were created.
+export const stampNewRows = createExtension(schema, (input) => {
+	if (input.operation !== "insert") return input.data;
+	if (input.tableName === "users" || input.tableName === "defaultProfiles") {
+		return { ...input.data, status: "pending", createdAt: Date.now() };
+	}
+	return input.data;
+});
+
 export const { wrapDb, verify } = verifyConfig(
 	schema,
 	{
-		extensions: [normalizeEmail, normalizeSlugs],
-		columns: {
-			users: {
-				status: { value: "pending" },
-				// Set once, when the row is created: callers can't pass it or change it.
-				createdAt: { value: () => Date.now(), managedByConfigOnly: true, frozen: true },
-			},
-			defaultProfiles: {
-				status: { value: "pending" },
-				createdAt: { value: () => Date.now(), managedByConfigOnly: true, frozen: true },
-			},
-			protectedDocs: {
-				ownerId: { frozen: true },
-			},
+		extensions: [normalizeEmail, normalizeSlugs, stampNewRows],
+		// Callers can't pass these: stampNewRows writes them.
+		protectFromCaller: {
+			users: ["status", "createdAt"],
+			defaultProfiles: ["status", "createdAt"],
+		},
+		// Set on insert, then nobody changes them, extensions included.
+		lockAfterInsert: {
+			users: ["createdAt"],
+			defaultProfiles: ["createdAt"],
+			protectedDocs: ["ownerId"],
 		},
 		uniqueColumn: {
 			users: ["by_email"],

@@ -18,12 +18,15 @@ Go through each table and decide:
 
 | The column... | Rule |
 | --- | --- |
-| has a sensible starting value the caller may override (`status: "draft"`) | `value` |
-| comes from the server, never the caller (the signed-in author, `updatedAt`) | `value` + `managedByConfigOnly` |
-| identifies or owns the row and never changes (`authorId`, `orgId`) | `frozen` (plus the two above if the server sets it) |
+| has a starting value (`status: "draft"`) | Nothing: the caller passes it. Or, when callers must never choose it, `protectFromCaller` + an extension that writes it |
+| comes from the server, never the caller (the signed-in author, `updatedAt`) | `protectFromCaller`, plus an extension that writes it |
+| identifies or owns the row and never changes (`authorId`, `orgId`) | `lockAfterInsert` (plus `protectFromCaller` and an extension if the server sets it) |
 | must not repeat (email, username) | `uniqueColumn`, on a one-field index |
 | must not repeat within a scope (slug per author, name per org) | `uniqueRow`, on an index of the scope fields plus the column |
 | needs cleaning before it's stored or compared (trim, lowercase) | an extension |
+| holds the id of a row in another table | a link: see [SKILL.md](../SKILL.md#links) |
+
+convex-verify never writes a value on its own: the caller passes it, or an extension you write returns it. Extensions are the only place it writes data.
 
 You don't need a `createdAt` column: Convex sets `_creationTime` on every document.
 
@@ -53,26 +56,25 @@ export default defineSchema({
 });
 ```
 
-`by_token` also lets value functions find the signed-in user.
+`by_token` also lets the extension find the signed-in user.
 
 ## 4. `convex/verify.ts`: the config
 
 ```ts
 // convex/verify.ts
-import { createExtension, verifyConfig, type ColumnValueCtx } from "convex-verify";
+import { createExtension, verifyConfig, type ExtensionCtx } from "convex-verify";
 import { ConvexError } from "convex/values";
 
 import type { DataModel } from "./_generated/dataModel";
 import schema from "./schema";
 
-// Value functions get a read-only ctx: `auth`, and a `db` that can only read.
-async function signedInTokenIdentifier(ctx: ColumnValueCtx) {
+async function signedInTokenIdentifier(ctx: ExtensionCtx) {
 	const identity = await ctx.auth.getUserIdentity();
 	if (!identity) throw new ConvexError({ code: "NOT_SIGNED_IN", message: "Sign in first." });
 	return identity.tokenIdentifier;
 }
 
-async function signedInUserId(ctx: ColumnValueCtx<DataModel>) {
+async function signedInUserId(ctx: ExtensionCtx<DataModel>) {
 	const tokenIdentifier = await signedInTokenIdentifier(ctx);
 	const user = await ctx.db
 		.query("users")
@@ -88,16 +90,31 @@ const lowercaseEmail = createExtension(schema, (input) => {
 	return { ...input.data, email: input.data.email.trim().toLowerCase() };
 });
 
-export const { wrapDb } = verifyConfig(schema, {
-	columns: {
-		users: {
-			tokenIdentifier: { value: signedInTokenIdentifier, managedByConfigOnly: true, frozen: true },
-		},
-		posts: {
-			status: { value: "draft" },
-			authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
-			updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-		},
+// The columns the server writes. Extensions get a read-only ctx: `auth`, and a `db` that can only read.
+const serverColumns = createExtension(schema, async (input) => {
+	if (input.tableName === "users" && input.operation === "insert") {
+		return { ...input.data, tokenIdentifier: await signedInTokenIdentifier(input.ctx) };
+	}
+	if (input.tableName === "posts") {
+		const updatedAt = Date.now();
+		if (input.operation === "insert") {
+			return { ...input.data, authorId: await signedInUserId(input.ctx), updatedAt };
+		}
+		return { ...input.data, updatedAt };
+	}
+	return input.data;
+});
+
+export const { wrapDb, verify } = verifyConfig(schema, {
+	// Callers can't pass these: serverColumns writes them.
+	protectFromCaller: {
+		users: ["tokenIdentifier"],
+		posts: ["authorId", "updatedAt"],
+	},
+	// Set on insert, then nobody changes them, extensions included.
+	lockAfterInsert: {
+		users: ["tokenIdentifier"],
+		posts: ["authorId"],
 	},
 	uniqueColumn: {
 		users: ["by_token", "by_email"],
@@ -105,14 +122,16 @@ export const { wrapDb } = verifyConfig(schema, {
 	uniqueRow: {
 		posts: ["by_author_slug"],
 	},
-	extensions: [lowercaseEmail],
+	extensions: [lowercaseEmail, serverColumns],
 });
 ```
 
 Notes:
 
-- Value functions can be inline (`value: async (ctx) => ...`, where `ctx` is typed for you) or named. Type a named one's `ctx` as `ColumnValueCtx` when it only uses `auth`, and as `ColumnValueCtx<DataModel>` when it reads tables.
-- If a list needs a column of another table (the author's name on a post), or deleting a row should delete or keep what points at it, add a link: see [SKILL.md](../SKILL.md#links).
+- An extension takes a single `input` parameter, so TypeScript narrows `data` by `tableName` and `operation`. On insert, `data` is typed as the whole document, but a protected column isn't in it until an extension writes it: don't read one from `input.data`.
+- Type a helper's `ctx` as `ExtensionCtx` when it only uses `auth`, and as `ExtensionCtx<DataModel>` when it reads tables.
+- On a replace, locked columns are carried over from the stored row, so `serverColumns` only sets `authorId` on insert.
+- If a row holds the id of a row in another table, add a link: see [SKILL.md](../SKILL.md#links).
 - A Convex file can export plain functions like these: only exports wrapped in `query`, `mutation` or `action` become API functions.
 
 ## 5. `convex/functions.ts`: wrap `ctx.db` once
@@ -145,7 +164,7 @@ import { mutation } from "./functions";
 
 export const createProfile = mutation({
 	args: { email: v.string(), name: v.string() },
-	// tokenIdentifier comes from the config, so it isn't an argument.
+	// tokenIdentifier comes from the extension, so it isn't an argument.
 	handler: (ctx, args) => ctx.db.insert("users", args),
 });
 ```
@@ -158,8 +177,8 @@ import { mutation } from "./functions";
 
 export const create = mutation({
 	args: { slug: v.string(), title: v.string() },
-	// status gets "draft"; authorId and updatedAt come from the config.
-	handler: (ctx, args) => ctx.db.insert("posts", args),
+	// authorId and updatedAt come from the extension.
+	handler: (ctx, args) => ctx.db.insert("posts", { ...args, status: "draft" }),
 });
 
 export const publish = mutation({
@@ -172,13 +191,15 @@ export const publish = mutation({
 		if (!author || author.tokenIdentifier !== identity?.tokenIdentifier) {
 			throw new ConvexError({ code: "FORBIDDEN", message: "Only the author can publish." });
 		}
-		// updatedAt is written again automatically.
+		// The extension writes updatedAt again.
 		await ctx.db.patch("posts", id, { status: "published" });
 	},
 });
 ```
 
-The arguments' types follow from the rules. `ctx.db.insert("posts", { slug, title, authorId })` is a TypeScript error, because only the config writes `authorId`. So is forwarding an `args` object that contains `authorId`: blocked columns are typed `ManagedColumnBlocked` / `FrozenColumnBlocked`, which no value fits.
+The arguments' types follow from the rules. `ctx.db.insert("posts", { slug, title, authorId })` is a TypeScript error, because `authorId` is in `protectFromCaller`. So is forwarding an `args` object that contains `authorId`: blocked columns are typed `ProtectedColumnBlocked` / `LockedColumnBlocked`, which no value fits.
+
+To show a form's errors before it submits, a query can call `verify.dryRunInsert(ctx, "posts", value)`: it runs every rule and extension, writes nothing, and returns `{ ok: true, data }` or `{ ok: false, errors }`.
 
 ## 7. Handle the errors on the client
 
@@ -211,7 +232,7 @@ import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
 
-test("posts get their author and a draft status, and slugs are unique per author", async () => {
+test("posts get their author, and slugs are unique per author", async () => {
 	const t = convexTest(schema, modules);
 	const alice = t.withIdentity({ tokenIdentifier: "alice" });
 	await alice.mutation(api.users.createProfile, { email: "Alice@Example.com", name: "Alice" });
@@ -219,6 +240,7 @@ test("posts get their author and a draft status, and slugs are unique per author
 	const id = await alice.mutation(api.posts.create, { slug: "hello", title: "Hello" });
 	const post = await t.run((ctx) => ctx.db.get("posts", id));
 	expect(post).toMatchObject({ status: "draft", slug: "hello" });
+	expect(post?.authorId).toBeDefined();
 
 	await expect(alice.mutation(api.posts.create, { slug: "hello", title: "Again" })).rejects.toThrow(
 		/unique/i,

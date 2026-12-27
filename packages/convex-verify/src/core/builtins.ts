@@ -1,11 +1,4 @@
-import {
-	DataModelFromSchemaDefinition,
-	DocumentByName,
-	GenericSchema,
-	SchemaDefinition,
-	TableNamesInDataModel,
-	WithoutSystemFields,
-} from 'convex/server';
+import { GenericSchema, SchemaDefinition } from 'convex/server';
 import { ConvexError } from 'convex/values';
 
 import {
@@ -14,243 +7,148 @@ import {
 	readFieldPath,
 	topLevelField,
 } from '../utils/helpers';
-import {
-	ColumnsConfigData,
-	ColumnsVerifyFn,
-	DataModelForSchema,
+import type {
+	ColumnRuleErrorData,
 	UniqueColumnConfigData,
-	UniqueColumnConflict,
-	UniqueRowConflict,
-	UniqueVerifyFn,
+	UniqueColumnErrorData,
 	UniqueRowConfigData,
 	UniqueRowConfigOptions,
+	UniqueRowErrorData,
 } from './types';
 
-type AnyRule = {
-	value?: unknown;
-	managedByConfigOnly?: boolean;
-	frozen?: boolean;
-};
-
-type ColumnsLike = Record<string, Record<string, AnyRule | undefined> | undefined>;
+type ColumnList = Record<string, readonly string[] | undefined>;
 
 export type WriteOperation = 'insert' | 'patch' | 'replace';
 
-/** How a write treats the column rules. */
-export type ColumnRulesMode = {
-	operation: WriteOperation;
-	/**
-	 * `dangerouslyInsert` / `dangerouslyPatch` / `dangerouslyReplace`: write
-	 * exactly what was passed. Lifts `managedByConfigOnly` and `frozen`; a
-	 * column left out still gets its value.
-	 */
-	dangerously: boolean;
-	/** Replace only: the stored document, so frozen columns can be carried over. */
-	current?: Record<string, unknown> | null;
-};
-
 const dangerousMethod = {
-	insert: 'ctx.dangerouslyInsert()',
-	patch: 'ctx.dangerouslyPatch()',
-	replace: 'ctx.dangerouslyReplace()',
+	insert: 'ctx.dangerouslyInsert',
+	patch: 'ctx.dangerouslyPatch',
+	replace: 'ctx.dangerouslyReplace',
 } as const;
 
-const columnRuleError = (column: string, message: string): never => {
-	throw new ConvexError({
-		message,
-		code: 'COLUMN_RULE_ERROR',
-		column,
-	});
-};
-
-const frozenError = (
+const columnRuleError = (
+	rule: ColumnRuleErrorData['rule'],
+	tableName: string,
 	column: string,
+	message: string,
+): ColumnRuleErrorData => ({
+	code: 'COLUMN_RULE_ERROR',
+	message,
+	rule,
+	tableName,
+	column,
+});
+
+const protectedError = (tableName: string, column: string, operation: WriteOperation) =>
+	columnRuleError(
+		'protectFromCaller',
+		tableName,
+		column,
+		`${tableName}.${column} is in protectFromCaller: callers can't pass it, an extension writes it. Leave it out, or use ${dangerousMethod[operation]}(..., { skip: ["protectFromCaller"] }) to set it anyway.`,
+	);
+
+const lockedError = (
+	tableName: string,
+	column: string,
+	operation: 'patch' | 'replace',
 	by: 'caller' | 'extension',
-	operation: 'patch' | 'replace' = 'patch',
 ) =>
 	columnRuleError(
+		'lockAfterInsert',
+		tableName,
 		column,
 		by === 'caller'
-			? `"${column}" is frozen: it can't change after insert. ${
-					operation === 'replace' ? 'ctx.db.replace() keeps its stored value, so leave it out. ' : ''
-				}Use ${dangerousMethod[operation]} to change it.`
-			: `"${column}" is frozen: it can't change after insert, but an extension ${operation === 'replace' ? 'changed' : 'set'} it during a ${operation}. Use ${dangerousMethod[operation]} to change it.`,
-	);
-
-const managedError = (column: string, operation: WriteOperation) =>
-	columnRuleError(
-		column,
-		`"${column}" is managedByConfigOnly: only the config writes it, so the caller can't pass it. Use ${dangerousMethod[operation]} to set it.`,
+			? `${tableName}.${column} is in lockAfterInsert: it can't change after insert. ${
+					operation === 'replace'
+						? 'A replace keeps its stored value, so leave it out. '
+						: 'Leave it out. '
+				}To change it anyway, use ${dangerousMethod[operation]}(..., { skip: ["lockAfterInsert"] }).`
+			: `${tableName}.${column} is in lockAfterInsert: it can't change after insert, but an extension ${
+					operation === 'replace' ? 'changed' : 'set'
+				} it during a ${operation}. To change it anyway, use ${dangerousMethod[operation]}(..., { skip: ["lockAfterInsert"] }).`,
 	);
 
 /**
- * The read-only ctx a value function gets: `auth`, and a db that can only
- * read. Built at runtime too, so a value function can't write even from
- * untyped code.
+ * The caller's side of the column rules, before extensions run. Rules refuse,
+ * they never strip. On insert and replace a column given as `undefined` counts
+ * as left out; on patch a key that's present is a change, even as `undefined`
+ * (which removes the field).
  */
-const valueCtx = (ctx: any) => {
-	const { db } = ctx;
-	return {
-		auth: ctx.auth,
-		db: {
-			get: db.get.bind(db),
-			query: db.query.bind(db),
-			normalizeId: db.normalizeId.bind(db),
-			system: db.system,
-		},
-	};
-};
-
-const resolveValue = async (column: string, value: unknown, ctx: unknown) => {
-	if (typeof value !== 'function') {
-		return value;
-	}
-	if (!ctx) {
-		columnRuleError(
-			column,
-			`"${column}" has a value function, which needs ctx. Call verify.columns({ ctx, tableName, operation, data }) instead of verify.columns(tableName, data).`,
-		);
-	}
-	return await value(valueCtx(ctx));
-};
-
-/**
- * Applies `columns` rules to the data of one insert or patch.
- *
- * Rules throw, they never strip: a blocked column is an error that names the
- * rule and the escape hatch. Values fill documents, not changes: `insert`
- * fills plain values the caller left out, while `patch` only writes
- * `managedByConfigOnly` columns that aren't frozen.
- */
-export const applyColumnRules = async (
-	config: ColumnsLike,
+export const checkCallerColumns = (
+	rules: { protectFromCaller: ColumnList; lockAfterInsert: ColumnList },
 	tableName: string,
 	data: Record<string, unknown>,
-	ctx: unknown,
-	mode: ColumnRulesMode,
-): Promise<Record<string, unknown>> => {
-	const rules = config[tableName];
-	if (!rules) {
-		return data;
+	operation: WriteOperation,
+	skip: ReadonlySet<string>,
+): ColumnRuleErrorData[] => {
+	const given = (column: string) =>
+		operation === 'patch' ? column in data : data[column] !== undefined;
+	const errors: ColumnRuleErrorData[] = [];
+	const protectedColumns = skip.has('protectFromCaller')
+		? []
+		: (rules.protectFromCaller[tableName] ?? []);
+	for (const column of protectedColumns) {
+		if (given(column)) errors.push(protectedError(tableName, column, operation));
 	}
-
-	const result: Record<string, unknown> = { ...data };
-
-	for (const [column, rule] of Object.entries(rules)) {
-		if (!rule) {
-			continue;
-		}
-
-		if (mode.operation === 'replace') {
-			// replace writes a whole document, so it takes the same input as insert:
-			// `undefined` means "not given".
-			const given = result[column] !== undefined;
-
-			if (rule.frozen) {
-				if (given && !mode.dangerously) {
-					frozenError(column, 'caller', 'replace');
-				}
-				// A frozen column keeps its stored value; its `value` never runs again.
-				// dangerouslyReplace can pass `undefined` on purpose to remove it.
-				const removeOnPurpose = mode.dangerously && column in result && !given;
-				if (!given && !removeOnPurpose) {
-					if (mode.current && column in mode.current) {
-						result[column] = mode.current[column];
-					} else {
-						delete result[column];
-					}
-				}
-				if (removeOnPurpose) {
-					delete result[column];
-				}
-				continue;
+	if (operation !== 'insert' && !skip.has('lockAfterInsert')) {
+		for (const column of rules.lockAfterInsert[tableName] ?? []) {
+			if (given(column) && !protectedColumns.includes(column)) {
+				errors.push(lockedError(tableName, column, operation, 'caller'));
 			}
-
-			if (rule.managedByConfigOnly) {
-				if (given && !mode.dangerously) {
-					managedError(column, 'replace');
-				}
-				if (mode.dangerously && column in result && !given) {
-					// Removed on purpose.
-					delete result[column];
-					continue;
-				}
-			}
-
-			const useValue =
-				'value' in rule && (!given || (rule.managedByConfigOnly === true && !mode.dangerously));
-			if (useValue) {
-				result[column] = await resolveValue(column, rule.value, ctx);
-			}
-			continue;
-		}
-
-		if (mode.operation === 'insert') {
-			// On insert, `undefined` means "not given", as with a default parameter.
-			const given = result[column] !== undefined;
-			if (rule.managedByConfigOnly && given && !mode.dangerously) {
-				managedError(column, 'insert');
-			}
-			const useValue =
-				'value' in rule && (!given || (rule.managedByConfigOnly === true && !mode.dangerously));
-			if (useValue) {
-				result[column] = await resolveValue(column, rule.value, ctx);
-			}
-			continue;
-		}
-
-		// On patch, a key that's present is a change, even as `undefined`
-		// (which removes the field).
-		const given = column in result;
-		if (given && !mode.dangerously) {
-			if (rule.frozen) {
-				frozenError(column, 'caller');
-			}
-			if (rule.managedByConfigOnly) {
-				managedError(column, 'patch');
-			}
-		}
-		if (rule.managedByConfigOnly && !rule.frozen && 'value' in rule && !given) {
-			result[column] = await resolveValue(column, rule.value, ctx);
 		}
 	}
+	return errors;
+};
 
+/**
+ * Replace only: a locked column the caller left out keeps its stored value,
+ * so extensions see the whole document. With `lockAfterInsert` skipped, a key
+ * given as `undefined` removes the column on purpose.
+ */
+export const carryLockedColumns = (
+	lockAfterInsert: ColumnList,
+	tableName: string,
+	data: Record<string, unknown>,
+	current: Record<string, unknown>,
+	skip: ReadonlySet<string>,
+): Record<string, unknown> => {
+	const result = { ...data };
+	for (const column of lockAfterInsert[tableName] ?? []) {
+		if (result[column] !== undefined) continue;
+		const removeOnPurpose = skip.has('lockAfterInsert') && column in result;
+		if (removeOnPurpose || !(column in current)) {
+			delete result[column];
+		} else {
+			result[column] = current[column];
+		}
+	}
 	return result;
 };
 
 /**
- * Throws when an extension set a frozen column during a normal patch. The
- * caller can't pass one (that's checked first), so any frozen column still in
- * the data came from an extension.
+ * After extensions: `lockAfterInsert` covers extensions too. On patch, a
+ * locked column in the data came from an extension (the caller's was refused
+ * first). On replace, locked columns are always carried over, so the values
+ * are compared with the stored document.
  */
-export const assertNoFrozenColumns = (
-	config: ColumnsLike,
+export const checkLockedAfterExtensions = (
+	lockAfterInsert: ColumnList,
 	tableName: string,
 	data: Record<string, unknown>,
-) => {
-	for (const [column, rule] of Object.entries(config[tableName] ?? {})) {
-		if (rule?.frozen && column in data) {
-			frozenError(column, 'extension');
+	write: { operation: 'patch' } | { operation: 'replace'; current: Record<string, unknown> },
+	callerData: Record<string, unknown>,
+): ColumnRuleErrorData[] => {
+	const errors: ColumnRuleErrorData[] = [];
+	for (const column of lockAfterInsert[tableName] ?? []) {
+		if (write.operation === 'patch') {
+			if (column in data && !(column in callerData)) {
+				errors.push(lockedError(tableName, column, 'patch', 'extension'));
+			}
+		} else if (!sameConvexValue(write.current[column], data[column])) {
+			errors.push(lockedError(tableName, column, 'replace', 'extension'));
 		}
 	}
-};
-
-/**
- * Throws when an extension changed a frozen column during a normal replace.
- * A replace always carries frozen columns over, so this compares the values
- * instead of looking for the key.
- */
-export const assertFrozenColumnsUnchanged = (
-	config: ColumnsLike,
-	tableName: string,
-	before: Record<string, unknown>,
-	after: Record<string, unknown>,
-) => {
-	for (const [column, rule] of Object.entries(config[tableName] ?? {})) {
-		if (rule?.frozen && !sameConvexValue(before[column], after[column])) {
-			frozenError(column, 'extension', 'replace');
-		}
-	}
+	return errors;
 };
 
 /** Deep equality for Convex values: primitives, bigint, bytes, arrays and objects. */
@@ -285,32 +183,6 @@ export const sameConvexValue = (a: unknown, b: unknown): boolean => {
 	return false;
 };
 
-export const buildColumnsVerifier = <
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	const C extends ColumnsConfigData<DataModelForSchema<S>>,
-	VC = { columns: C },
->(
-	config: C,
-) => {
-	const verify: ColumnsVerifyFn<S, VC> = (async (...args: any[]) => {
-		const input =
-			args.length === 2
-				? { tableName: args[0], operation: 'insert' as const, data: args[1], ctx: undefined }
-				: args[0];
-
-		return applyColumnRules(config as ColumnsLike, input.tableName, input.data, input.ctx, {
-			operation: input.operation,
-			dangerously: false,
-		});
-	}) as ColumnsVerifyFn<S, VC>;
-
-	return {
-		_type: 'columns' as const,
-		config,
-		verify,
-	};
-};
-
 type AnyDoc = Record<string, any> & { _id: string };
 
 /**
@@ -318,20 +190,21 @@ type AnyDoc = Record<string, any> & { _id: string };
  * extensions and uniqueness checks never run against the wrong table.
  */
 export const assertIdInTable = (
-	ctx: { db: { normalizeId: (tableName: any, id: string) => unknown } },
+	db: { normalizeId: (tableName: any, id: string) => unknown },
 	tableName: string,
 	id: unknown,
 ) => {
-	if (typeof id !== 'string' || ctx.db.normalizeId(tableName, id) === null) {
+	if (typeof id !== 'string' || db.normalizeId(tableName, id) === null) {
 		throw new ConvexError({
-			message: `Unable to patch document: id "${id}" is not a document id of table [${tableName}].`,
+			message: `id "${id}" is not a document id of table [${tableName}].`,
 			code: 'ID_TABLE_MISMATCH_ERROR',
+			tableName,
 		});
 	}
 };
 
 type FindConflictArgs = {
-	ctx: any;
+	db: Reader;
 	tableName: string;
 	index: string;
 	columns: { column: string; value: unknown }[];
@@ -348,13 +221,13 @@ type FindConflictArgs = {
  * and never throws on data that already has duplicates the way `.unique()` does.
  */
 const findConflict = async ({
-	ctx,
+	db,
 	tableName,
 	index,
 	columns,
 	isSameDocument,
 }: FindConflictArgs): Promise<AnyDoc | null> => {
-	const candidates: AnyDoc[] = await ctx.db
+	const candidates: AnyDoc[] = await db
 		.query(tableName)
 		.withIndex(index, (q: any) =>
 			columns.reduce((query: any, { column, value }) => query.eq(column, value), q),
@@ -375,217 +248,159 @@ const findConflict = async ({
  * Decides whether an existing row is the document being written. On insert no
  * row is; on patch only the patched row is, matched by its `_id`.
  */
-const sameDocumentMatcher =
-	(operation: WriteOperation, patchId: string | undefined) =>
-	(doc: AnyDoc) =>
-		operation !== 'insert' && patchId !== undefined && doc._id === patchId;
+const sameDocumentMatcher = (write: UniqueWrite) => (doc: AnyDoc) =>
+	write.operation !== 'insert' && doc._id === write.id;
 
-const parseUniqueVerifyArgs = (args: any[]) =>
-	args.length === 3
-		? {
-				ctx: args[0],
-				tableName: args[1],
-				operation: 'insert' as const,
-				data: args[2],
-			}
-		: args.length === 4
-			? {
-					ctx: args[0],
-					tableName: args[1],
-					operation: 'patch' as const,
-					patchId: args[2],
-					data: args[3],
-				}
-			: args[0];
+/** Each configured table's indexes, with their fields read from the schema. */
+const indexesByTable = <I>(tables: string[], read: (tableName: string) => I[] | undefined) =>
+	new Map(
+		tables.flatMap((tableName) => {
+			const indexes = read(tableName);
+			return indexes ? [[tableName, indexes] as const] : [];
+		}),
+	);
 
-export const buildUniqueRowVerifier = <
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	const C extends UniqueRowConfigData<DataModelForSchema<S>>,
->(
+/** The write a uniqueness check is for. On patch and replace, `id` is the written row. */
+export type UniqueWrite = { operation: 'insert' } | { operation: 'patch' | 'replace'; id: string };
+
+type Reader = {
+	get(table: any, id: any): Promise<any>;
+	query(table: any): any;
+};
+
+/**
+ * A uniqueness rule: `check` returns every conflict (empty when none). The
+ * write throws the first; a dry run returns them all.
+ */
+export type UniqueChecker<E> = {
+	check(
+		db: Reader,
+		tableName: string,
+		write: UniqueWrite,
+		data: Record<string, unknown>,
+	): Promise<E[]>;
+};
+
+export const buildUniqueRowChecker = <S extends SchemaDefinition<GenericSchema, boolean>>(
 	schema: S,
-	config: C,
-) => {
-	type DataModel = DataModelFromSchemaDefinition<S>;
-
-	const uniqueRowError = (message: string, conflict?: UniqueRowConflict): never => {
-		throw new ConvexError({
-			message,
-			code: 'UNIQUE_ROW_VERIFICATION_ERROR',
-			...conflict,
-		});
-	};
-
-	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const { ctx, tableName, operation, patchId, data } = parseUniqueVerifyArgs(args);
-
-		if (operation !== 'insert') {
-			assertIdInTable(ctx, tableName, patchId);
-		}
-
-		const indexesData = constructIndexData<
-			S,
-			DataModel,
-			typeof tableName,
-			UniqueRowConfigOptions
-		>(schema, tableName, config);
-
-		if (!indexesData) {
-			return data;
-		}
-
-		// Loaded at most once per call, and only for a patch that leaves some
-		// index field out.
-		let currentDoc: AnyDoc | null | undefined;
-
-		for (const indexInfo of indexesData) {
-			const { name, fields, queryExistingWithNullish } = indexInfo;
-
+	config: UniqueRowConfigData<any>,
+): UniqueChecker<UniqueRowErrorData> => {
+	// Index fields come from the schema, so the config is checked once, here.
+	const byTable = indexesByTable(Object.keys(config), (tableName) =>
+		constructIndexData<S, any, any, UniqueRowConfigOptions>(schema, tableName, config),
+	);
+	for (const [tableName, indexes] of byTable) {
+		for (const { name, fields } of indexes) {
 			if (fields.length < 2) {
-				uniqueRowError(
-					`Index [${name}] on table [${tableName}] has ${fields.length} field. 'uniqueRow' needs an index with two or more fields; use 'uniqueColumn' for a single field.`,
+				throw new Error(
+					`convex-verify: uniqueRow: index [${name}] on table [${tableName}] has ${fields.length} field. 'uniqueRow' needs an index with two or more fields; use 'uniqueColumn' for a single field.`,
 				);
 			}
-
-			let row: Record<string, unknown> = data;
-
-			if (operation === 'patch') {
-				if (!patchId) {
-					uniqueRowError('Unable to patch document without an id.');
-				}
-
-				// A patch that doesn't touch the index can't change whether the row is unique.
-				if (!fields.some((field) => topLevelField(field) in data)) {
-					continue;
-				}
-
-				if (fields.some((field) => !(topLevelField(field) in data))) {
-					if (currentDoc === undefined) {
-						currentDoc = await ctx.db.get(tableName, patchId);
-					}
-
-					// The document is gone: nothing to compare, and the patch itself
-					// fails with Convex's own error.
-					if (!currentDoc) {
-						continue;
-					}
-
-					row = { ...currentDoc, ...data };
-				}
-			}
-
-			const columnData = constructColumnData(fields, row, {
-				allowNullishValue: queryExistingWithNullish === true,
-			});
-
-			// A missing or null field means there is nothing to compare against.
-			if (!columnData) {
-				continue;
-			}
-
-			const existing = await findConflict({
-				ctx,
-				tableName,
-				index: name,
-				columns: columnData,
-				isSameDocument: sameDocumentMatcher(operation, patchId),
-			});
-
-			if (!existing) {
-				continue;
-			}
-
-			uniqueRowError(
-				operation === 'insert'
-					? `Unable to [insert] document. In table [${tableName}], there is an existing row that has the same data combination in the columns: [${fields.join(', ')}].`
-					: `In '${tableName}' table, there already exists a value match of the columns: [${fields.join(',')}].`,
-				{ tableName, index: name, columns: fields, existingId: existing._id as string },
-			);
 		}
-
-		return data;
-	}) as UniqueVerifyFn<S>;
-
+	}
 	return {
-		_type: 'uniqueRow' as const,
-		config,
-		verify,
+		async check(db, tableName, write, data) {
+			const indexesData = byTable.get(tableName);
+			if (!indexesData) return [];
+
+			const errors: UniqueRowErrorData[] = [];
+			// Loaded at most once per call, and only for a patch that leaves some
+			// index field out.
+			let currentDoc: AnyDoc | null | undefined;
+
+			for (const { name, fields, queryExistingWithNullish } of indexesData) {
+				let row: Record<string, unknown> = data;
+
+				if (write.operation === 'patch') {
+					// A patch that doesn't touch the index can't change whether the row is unique.
+					if (!fields.some((field) => topLevelField(field) in data)) continue;
+
+					if (fields.some((field) => !(topLevelField(field) in data))) {
+						if (currentDoc === undefined) currentDoc = await db.get(tableName, write.id);
+						// The document is gone: nothing to compare, and the patch itself
+						// fails with Convex's own error.
+						if (!currentDoc) continue;
+						row = { ...currentDoc, ...data };
+					}
+				}
+
+				const columnData = constructColumnData(fields, row as any, {
+					allowNullishValue: queryExistingWithNullish === true,
+				});
+				// A missing or null field means there is nothing to compare against.
+				if (!columnData) continue;
+
+				const existing = await findConflict({
+					db,
+					tableName,
+					index: name,
+					columns: columnData,
+					isSameDocument: sameDocumentMatcher(write),
+				});
+				if (!existing) continue;
+
+				errors.push({
+					code: 'UNIQUE_ROW_VERIFICATION_ERROR',
+					message: `${tableName} already has a row with the same [${fields.join(', ')}] (index ${name}): ${existing._id}.`,
+					tableName,
+					index: name,
+					columns: fields,
+					existingId: existing._id as string,
+				});
+			}
+			return errors;
+		},
 	};
 };
 
-export const buildUniqueColumnVerifier = <
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	const C extends UniqueColumnConfigData<DataModelForSchema<S>>,
->(
+export const buildUniqueColumnChecker = <S extends SchemaDefinition<GenericSchema, boolean>>(
 	schema: S,
-	config: C,
-) => {
-	type DataModel = DataModelFromSchemaDefinition<S>;
-
-	const uniqueColumnError = (message: string, conflict?: UniqueColumnConflict): never => {
-		throw new ConvexError({
-			message,
-			code: 'UNIQUE_COLUMN_VERIFICATION_ERROR',
-			...conflict,
-		});
-	};
-
-	const verify: UniqueVerifyFn<S> = (async (...args: any[]) => {
-		const { ctx, tableName, operation, patchId, data } = parseUniqueVerifyArgs(args);
-
-		if (operation !== 'insert') {
-			assertIdInTable(ctx, tableName, patchId);
-		}
-
-		const indexesData = constructIndexData<S, DataModel, typeof tableName>(
-			schema,
-			tableName,
-			config,
-		);
-
-		if (!indexesData) {
-			return data;
-		}
-
-		for (const { name, fields } of indexesData) {
+	config: UniqueColumnConfigData<any>,
+): UniqueChecker<UniqueColumnErrorData> => {
+	const byTable = indexesByTable(Object.keys(config), (tableName) =>
+		constructIndexData<S, any, any>(schema, tableName, config),
+	);
+	for (const [tableName, indexes] of byTable) {
+		for (const { name, fields } of indexes) {
 			// The column is read from the schema rather than guessed from the index
 			// name, so `by_userEmail` on ["email"] works.
 			if (fields.length !== 1) {
-				uniqueColumnError(
-					`Index [${name}] on table [${tableName}] has ${fields.length} fields. 'uniqueColumn' needs a one-field index; use 'uniqueRow' for a combination of fields.`,
+				throw new Error(
+					`convex-verify: uniqueColumn: index [${name}] on table [${tableName}] has ${fields.length} fields. 'uniqueColumn' needs a one-field index; use 'uniqueRow' for a combination of fields.`,
 				);
 			}
-
-			const columnName = fields[0]!;
-			const value = readFieldPath(data, columnName);
-
-			if (value === undefined || value === null) {
-				continue;
-			}
-
-			const existing = await findConflict({
-				ctx,
-				tableName,
-				index: name,
-				columns: [{ column: columnName, value }],
-				isSameDocument: sameDocumentMatcher(operation, patchId),
-			});
-
-			if (!existing) {
-				continue;
-			}
-
-			uniqueColumnError(
-				`In [${tableName}] table, there already exists value "${value}" in column [${columnName}].`,
-				{ tableName, index: name, column: columnName, existingId: existing._id as string },
-			);
 		}
-
-		return data;
-	}) as UniqueVerifyFn<S>;
-
+	}
 	return {
-		_type: 'uniqueColumn' as const,
-		config,
-		verify,
+		async check(db, tableName, write, data) {
+			const indexesData = byTable.get(tableName);
+			if (!indexesData) return [];
+
+			const errors: UniqueColumnErrorData[] = [];
+			for (const { name, fields } of indexesData) {
+				const column = fields[0]!;
+				const value = readFieldPath(data, column);
+				if (value === undefined || value === null) continue;
+
+				const existing = await findConflict({
+					db,
+					tableName,
+					index: name,
+					columns: [{ column, value }],
+					isSameDocument: sameDocumentMatcher(write),
+				});
+				if (!existing) continue;
+
+				errors.push({
+					code: 'UNIQUE_COLUMN_VERIFICATION_ERROR',
+					message: `${tableName}.${column} "${value}" already exists, in row ${existing._id} (index ${name}).`,
+					tableName,
+					index: name,
+					column,
+					existingId: existing._id as string,
+				});
+			}
+			return errors;
+		},
 	};
 };

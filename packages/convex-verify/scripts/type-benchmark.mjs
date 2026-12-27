@@ -21,8 +21,8 @@ const outDir = path.join(benchmarkDir, caseIndex ?? "");
 
 /** Tables, links, and how many instantiations links may add on top of Convex alone. */
 const cases = [
-	{ tables: 600, links: 600, budget: 2_200_000 },
-	{ tables: 1200, links: 600, budget: 2_200_000 },
+	{ tables: 600, links: 600, budget: 600_000 },
+	{ tables: 1200, links: 600, budget: 600_000 },
 ];
 
 const options = {
@@ -56,7 +56,7 @@ ${Array.from({ length: tables }, (_, i) => table(i)).join("\n")}
 };
 
 const link = (i, tables) =>
-	`{ from: "t${(i + 1) % tables}", to: "t${i}", linkColumn: "ref0", copy: { os0: "os1", s0: "os2" }, onDelete: { set: { os1: "gone", os2: undefined } } }`;
+	`{ from: "t${(i + 1) % tables}", to: "t${i}", linkColumn: "ref0" }`;
 
 /** What any Convex app does: a db typed by the schema, and a write. */
 const convexSource = `import type { DataModelFromSchemaDefinition, GenericMutationCtx } from "convex/server";
@@ -138,7 +138,7 @@ const runCase = ({ tables, links, budget }) => {
 	);
 	const suggestions = complete(
 		"complete-links.ts",
-		linksSource(tables, links, `, { from: "t3", to: "t1", linkColumn: "", onDelete: "cascade" }`),
+		linksSource(tables, links, `, { from: "t3", to: "t1", linkColumn: "" }`),
 		'linkColumn: "',
 	);
 	const added = withLinks.instantiations - convex.instantiations;

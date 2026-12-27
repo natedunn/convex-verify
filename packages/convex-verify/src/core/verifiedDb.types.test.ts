@@ -7,7 +7,7 @@ import { type MutationCtx, triggers } from '../__tests__/verifiedFunctions';
 
 type DataModel = DataModelFromSchemaDefinition<typeof schema>;
 
-// posts: status has a value, orgId is frozen, updatedAt is managedByConfigOnly.
+// posts: updatedAt is in protectFromCaller (an extension writes it), orgId in lockAfterInsert.
 function assertHandlerCtxIsVerified(
 	ctx: MutationCtx,
 	postId: GenericId<'posts'>,
@@ -15,25 +15,32 @@ function assertHandlerCtxIsVerified(
 	args: { title: string; slug: string; authorId: string; updatedAt: number },
 ) {
 	void ctx.db.insert('posts', { title: 'x', slug: 'x', authorId: 'a' });
-	// @ts-expect-error updatedAt is managedByConfigOnly
+	// @ts-expect-error updatedAt is in protectFromCaller
 	void ctx.db.insert('posts', { title: 'x', slug: 'x', authorId: 'a', updatedAt: 1 });
-	// @ts-expect-error updatedAt is managedByConfigOnly, also in a forwarded object
+	// @ts-expect-error updatedAt is in protectFromCaller, also in a forwarded object
 	void ctx.db.insert('posts', args);
-	// @ts-expect-error orgId is frozen
+	// @ts-expect-error orgId is in lockAfterInsert
 	void ctx.db.patch('posts', postId, { orgId: 'o' });
-	// @ts-expect-error orgId is frozen: replace keeps it
+	// @ts-expect-error orgId is in lockAfterInsert: replace keeps it
 	void ctx.db.replace('posts', postId, { title: 'x', slug: 'x', authorId: 'a', orgId: 'o' });
 	// @ts-expect-error the id-only form isn't supported
 	void ctx.db.patch(postId, { title: 'x' });
 	// @ts-expect-error the id is from another table
 	void ctx.db.delete('posts', userId);
 
-	// The escape hatches take the blocked columns.
-	void ctx.dangerouslyInsert('posts', args);
-	void ctx.dangerouslyPatch('posts', postId, { orgId: 'o', updatedAt: 2 });
-	void ctx.dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a', orgId: 'o' });
+	// The escape hatches take the columns of the rules they skip.
+	void ctx.dangerouslyInsert('posts', args, { skip: ['protectFromCaller'] });
+	void ctx.dangerouslyPatch('posts', postId, { orgId: 'o', updatedAt: 2 }, { skip: ['protectFromCaller', 'lockAfterInsert'] });
+	void ctx.dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a', orgId: 'o' }, { skip: ['lockAfterInsert'] });
+	void ctx.dangerouslyPatch('posts', postId, { orgId: 'o', updatedAt: 2 }, { skipAllRules: true });
+	// @ts-expect-error skipping lockAfterInsert doesn't lift protectFromCaller
+	void ctx.dangerouslyPatch('posts', postId, { updatedAt: 2 }, { skip: ['lockAfterInsert'] });
+	// @ts-expect-error the options are required
+	void ctx.dangerouslyPatch('posts', postId, { title: 'x' });
+	// @ts-expect-error not a rule name
+	void ctx.dangerouslyPatch('posts', postId, { title: 'x' }, { skip: ['frozen'] });
 	// @ts-expect-error the id is from another table
-	void ctx.dangerouslyPatch('posts', userId, { orgId: 'o' });
+	void ctx.dangerouslyPatch('posts', userId, { orgId: 'o' }, { skip: ['lockAfterInsert'] });
 
 	// Reads are Convex's own.
 	void ctx.db.get('posts', postId);
@@ -54,9 +61,9 @@ function assertTriggerCtxIsVerified() {
 		if (change.operation !== 'insert') return;
 		const post = ctx.db.normalizeId('posts', change.newDoc.postId);
 		if (!post) return;
-		// @ts-expect-error orgId is frozen, inside a trigger as well
+		// @ts-expect-error orgId is in lockAfterInsert, inside a trigger as well
 		await ctx.db.patch('posts', post, { orgId: 'o' });
-		await ctx.dangerouslyPatch('posts', post, { orgId: 'o' });
+		await ctx.dangerouslyPatch('posts', post, { orgId: 'o' }, { skip: ['lockAfterInsert'] });
 	});
 }
 

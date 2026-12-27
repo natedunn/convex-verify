@@ -1,37 +1,91 @@
 import { DataModelFromSchemaDefinition, GenericSchema, SchemaDefinition } from 'convex/server';
 import type { GenericDatabaseWriter } from 'convex/server';
+import { ConvexError } from 'convex/values';
 
 import {
-	applyColumnRules,
-	assertFrozenColumnsUnchanged,
 	assertIdInTable,
-	assertNoFrozenColumns,
-	buildColumnsVerifier,
-	buildUniqueColumnVerifier,
-	buildUniqueRowVerifier,
+	buildUniqueColumnChecker,
+	buildUniqueRowChecker,
+	carryLockedColumns,
+	checkCallerColumns,
+	checkLockedAfterExtensions,
+	type UniqueChecker,
+	type UniqueWrite,
 } from './builtins';
 import { buildFindViolations } from './findViolations';
 import { buildLinkAudits } from './linkAudits';
-import { buildLinks, type LinkPlan, type LinkWriter } from './links';
+import { buildLinks } from './links';
 import type { AnyLink, LinksParam } from './linkTypes';
-import { runExtensions } from './plugin';
-import {
-	escapeHatches,
-	isMarkedCopyWrite,
-	isMarkedDangerous,
-	isMarkedSkipAllRules,
-	tableFormArgs,
-} from './verifiedDb';
-import {
-	ConfigRegistry,
+import { runExtensions, type Extension } from './plugin';
+import { escapeHatches, parseSkip, skipMarkOf, tableFormArgs, type SkipMark } from './verifiedDb';
+import type {
 	DataModelForSchema,
-	MutationCtxForSchema,
+	ExtensionErrorData,
+	RuleName,
 	TriggersLike,
 	ValidateVerifyConfig,
 	VerifiedCtx,
 	VerifyConfigInput,
+	VerifyErrorData,
 	VerifyRegistry,
 } from './types';
+
+type Data = Record<string, unknown>;
+type ColumnList = Record<string, readonly string[] | undefined>;
+
+/** The parts of a db the rules read with. Reads only. */
+type Reader = {
+	get(table: any, id: any): Promise<any>;
+	query(table: any): any;
+	normalizeId(table: any, id: string): unknown;
+	system: unknown;
+};
+
+type Write =
+	| { operation: 'insert' }
+	| { operation: 'patch'; id: string }
+	| { operation: 'replace'; id: string; current: Data };
+
+/** A db that can only read, built at runtime too, so an extension can't write even from untyped code. */
+const readOnly = (db: Reader) => ({
+	get: db.get.bind(db),
+	query: db.query.bind(db),
+	normalizeId: db.normalizeId.bind(db),
+	system: db.system,
+});
+
+/** A `ConvexError` an extension threw, as a dry run reports it. */
+const extensionError = (error: ConvexError<any>): ExtensionErrorData => ({
+	code: 'EXTENSION_ERROR',
+	message:
+		typeof error.data === 'object' && error.data !== null && typeof error.data.message === 'string'
+			? error.data.message
+			: typeof error.data === 'string'
+				? error.data
+				: error.message,
+	data: error.data,
+});
+
+/** An id from another table, as a check without a write reports it. */
+const idErrorOf = (error: unknown): VerifyErrorData[] | null =>
+	error instanceof ConvexError && (error.data as { code?: unknown })?.code === 'ID_TABLE_MISMATCH_ERROR'
+		? [error.data as VerifyErrorData]
+		: null;
+
+const checkConfig = (schema: SchemaDefinition<GenericSchema, boolean>, configs: Record<string, unknown>) => {
+	if ('columns' in configs) {
+		throw new Error(
+			'convex-verify: "columns" was removed in 3.0. Use protectFromCaller and lockAfterInsert (table → list of columns), and an extension to write values.',
+		);
+	}
+	for (const rule of ['protectFromCaller', 'lockAfterInsert'] as const) {
+		for (const tableName of Object.keys((configs[rule] as ColumnList | undefined) ?? {})) {
+			if (!(tableName in schema.tables)) {
+				throw new Error(`convex-verify: ${rule}: "${tableName}" isn't a table in the schema.`);
+			}
+		}
+	}
+};
 
 export const verifyConfig = <
 	S extends GenericSchema,
@@ -49,384 +103,292 @@ export const verifyConfig = <
 ) => {
 	type DataModel = DataModelFromSchemaDefinition<SD>;
 
-	const columnsConfig = (configs.columns ?? {}) as Record<string, Record<string, any>>;
+	checkConfig(_schema, configs as Record<string, unknown>);
 
-	const builtins = {
-		...(configs.columns
-			? {
-					columns: buildColumnsVerifier<SD, NonNullable<typeof configs.columns>, VC>(
-						configs.columns,
-					),
+	const columnLists = {
+		protectFromCaller: (configs.protectFromCaller ?? {}) as ColumnList,
+		lockAfterInsert: (configs.lockAfterInsert ?? {}) as ColumnList,
+	};
+	const uniqueRow = configs.uniqueRow ? buildUniqueRowChecker(_schema, configs.uniqueRow) : null;
+	const uniqueColumn = configs.uniqueColumn
+		? buildUniqueColumnChecker(_schema, configs.uniqueColumn)
+		: null;
+	const links = configs.links ? buildLinks(_schema, configs.links as any) : null;
+	const extensions = (configs.extensions ?? []) as readonly Extension<any>[];
+
+	/**
+	 * Every rule of one write, in order, without the write: the caller's column
+	 * rules → extensions → `lockAfterInsert` on what extensions returned →
+	 * links → `uniqueRow` → `uniqueColumn`. A write throws the first error; a
+	 * dry run collects them all (an extension that throws stops it, since the
+	 * checks after it need its data).
+	 */
+	const runRules = async (
+		db: Reader,
+		auth: unknown,
+		tableName: string,
+		write: Write,
+		callerData: Data,
+		skip: ReadonlySet<RuleName>,
+		mode: 'write' | 'dryRun',
+	): Promise<{ data: Data; errors: VerifyErrorData[] }> => {
+		const errors: VerifyErrorData[] = [];
+		const report = (found: VerifyErrorData[]) => {
+			if (found.length === 0) return;
+			if (mode === 'write') throw new ConvexError(found[0] as any);
+			errors.push(...found);
+		};
+
+		report(checkCallerColumns(columnLists, tableName, callerData, write.operation, skip));
+
+		let data =
+			write.operation === 'replace'
+				? carryLockedColumns(columnLists.lockAfterInsert, tableName, callerData, write.current, skip)
+				: callerData;
+
+		if (extensions.length > 0 && !skip.has('extensions')) {
+			try {
+				data = (await runExtensions(extensions, {
+					ctx: { auth, db: readOnly(db) },
+					tableName,
+					operation: write.operation,
+					patchId: write.operation === 'insert' ? undefined : write.id,
+					schema: _schema,
+					data,
+				})) as Data;
+			} catch (error) {
+				if (mode === 'dryRun' && error instanceof ConvexError) {
+					errors.push(extensionError(error));
+					return { data, errors };
 				}
-			: {}),
-		...(configs.uniqueRow
-			? {
-					uniqueRow: buildUniqueRowVerifier<SD, NonNullable<typeof configs.uniqueRow>>(
-						_schema,
-						configs.uniqueRow,
-					),
-				}
-			: {}),
-		...(configs.uniqueColumn
-			? {
-					uniqueColumn: buildUniqueColumnVerifier<
-						SD,
-						NonNullable<typeof configs.uniqueColumn>
-					>(_schema, configs.uniqueColumn),
-				}
-			: {}),
+				throw error;
+			}
+		}
+
+		if (write.operation !== 'insert' && !skip.has('lockAfterInsert')) {
+			report(
+				checkLockedAfterExtensions(columnLists.lockAfterInsert, tableName, data, write, callerData),
+			);
+		}
+
+		const uniqueWrite: UniqueWrite =
+			write.operation === 'insert' ? write : { operation: write.operation, id: write.id };
+
+		if (links && !skip.has('links')) {
+			report(await links.checkTargets(db, tableName, data, uniqueWrite));
+		}
+		const unique: [RuleName, UniqueChecker<VerifyErrorData> | null][] = [
+			['uniqueRow', uniqueRow],
+			['uniqueColumn', uniqueColumn],
+		];
+		for (const [rule, checker] of unique) {
+			if (checker && !skip.has(rule)) report(await checker.check(db, tableName, uniqueWrite, data));
+		}
+
+		return { data, errors };
 	};
 
-	const links = configs.links ? buildLinks(_schema, configs as any) : null;
+	/** The stored document a replace starts from. */
+	const loadForReplace = async (db: Reader, tableName: string, id: string): Promise<Data> => {
+		const current = (await db.get(tableName, id)) as Data | null;
+		if (!current) {
+			throw new Error(`convex-verify: replace: there is no document in [${tableName}] with id ${id}.`);
+		}
+		return current;
+	};
+
+	/** Reasons deleting `id` would break a link. Reads only. */
+	const deleteErrors = async (db: Reader, tableName: string, id: string) =>
+		links ? await links.checkDelete(db, tableName, id) : [];
+
+	// ─── verify: checks without a write ──────────────────────────────────────
+
+	const dryRunSkip = (method: string, options: unknown) => {
+		const skip = (options as { skip?: unknown } | undefined)?.skip;
+		return skip === undefined ? new Set<RuleName>() : (parseSkip(method, { skip }, true) as Set<RuleName>);
+	};
+
+	const result = (data: Data | undefined, errors: VerifyErrorData[]) =>
+		errors.length > 0
+			? { ok: false as const, errors }
+			: data
+				? { ok: true as const, data }
+				: { ok: true as const };
+
+	/** Runs a check that starts by checking the id: an id from another table is an error in the result. */
+	const withIdCheck = async <T>(db: Reader, tableName: string, id: unknown, run: () => Promise<T>) => {
+		try {
+			assertIdInTable(db, tableName, id);
+		} catch (error) {
+			const errors = idErrorOf(error);
+			if (errors) return { ok: false as const, errors };
+			throw error;
+		}
+		return await run();
+	};
+
+	const directCheck =
+		(checker: UniqueChecker<VerifyErrorData>) =>
+		async (ctx: { db: Reader }, tableName: string, ...rest: unknown[]) => {
+			if (rest.length === 2) {
+				const [id, data] = rest as [string, Data];
+				return withIdCheck(ctx.db, tableName, id, async () =>
+					result(undefined, await checker.check(ctx.db, tableName, { operation: 'patch', id }, data)),
+				);
+			}
+			const [data] = rest as [Data];
+			return result(undefined, await checker.check(ctx.db, tableName, { operation: 'insert' }, data));
+		};
+
+	type Ctx = { auth: unknown; db: Reader };
 
 	const verify = {
-		...(builtins.columns ? { columns: builtins.columns.verify } : {}),
-		...(builtins.uniqueRow ? { uniqueRow: builtins.uniqueRow.verify } : {}),
-		...(builtins.uniqueColumn ? { uniqueColumn: builtins.uniqueColumn.verify } : {}),
+		async dryRunInsert(ctx: Ctx, tableName: string, value: Data, options?: unknown) {
+			const skip = dryRunSkip('verify.dryRunInsert()', options);
+			const { data, errors } = await runRules(
+				ctx.db,
+				ctx.auth,
+				tableName,
+				{ operation: 'insert' },
+				value,
+				skip,
+				'dryRun',
+			);
+			return result(data, errors);
+		},
+		async dryRunPatch(ctx: Ctx, tableName: string, id: string, value: Data, options?: unknown) {
+			const skip = dryRunSkip('verify.dryRunPatch()', options);
+			return withIdCheck(ctx.db, tableName, id, async () => {
+				const { data, errors } = await runRules(
+					ctx.db,
+					ctx.auth,
+					tableName,
+					{ operation: 'patch', id },
+					value,
+					skip,
+					'dryRun',
+				);
+				return result(data, errors);
+			});
+		},
+		async dryRunReplace(ctx: Ctx, tableName: string, id: string, value: Data, options?: unknown) {
+			const skip = dryRunSkip('verify.dryRunReplace()', options);
+			return withIdCheck(ctx.db, tableName, id, async () => {
+				const current = await loadForReplace(ctx.db, tableName, id);
+				const { data, errors } = await runRules(
+					ctx.db,
+					ctx.auth,
+					tableName,
+					{ operation: 'replace', id, current },
+					value,
+					skip,
+					'dryRun',
+				);
+				return result(data, errors);
+			});
+		},
+		async dryRunDelete(ctx: { db: Reader }, tableName: string, id: string) {
+			return withIdCheck(ctx.db, tableName, id, async () =>
+				result(undefined, await deleteErrors(ctx.db, tableName, id)),
+			);
+		},
+		...(uniqueColumn ? { uniqueColumn: directCheck(uniqueColumn) } : {}),
+		...(uniqueRow ? { uniqueRow: directCheck(uniqueRow) } : {}),
 		findViolations: buildFindViolations(_schema, configs.uniqueRow as any),
 		...(links ? buildLinkAudits(links) : {}),
-	} as VerifyRegistry<SD, VC>;
+	} as unknown as VerifyRegistry<SD, VC>;
 
-	const config = {
-		...(configs.columns ? { columns: configs.columns } : {}),
-		...(configs.uniqueRow ? { uniqueRow: configs.uniqueRow } : {}),
-		...(configs.uniqueColumn ? { uniqueColumn: configs.uniqueColumn } : {}),
-		...(configs.links ? { links: configs.links } : {}),
-	} as ConfigRegistry<VC>;
-
-	const customExtensions = (configs.extensions ?? []) as readonly any[];
-
-	/**
-	 * Everything after the column rules, the same for every write: custom
-	 * extensions, the copies of links, then the uniqueness checks. They run for
-	 * the `dangerously*` methods too: they protect the data, not the caller
-	 * boundary.
-	 */
-	const runChecks = async (
-		ctx: MutationCtxForSchema<SD>,
-		tableName: string,
-		write: { operation: 'insert' } | { operation: 'patch' | 'replace'; id: string },
-		data: Record<string, unknown>,
-		dangerously: boolean,
-	) => {
-		const base =
-			write.operation === 'insert'
-				? { ctx, tableName, operation: 'insert' as const, schema: _schema }
-				: {
-						ctx,
-						tableName,
-						operation: write.operation,
-						patchId: write.id,
-						schema: _schema,
-					};
-
-		let verifiedData = data;
-
-		if (customExtensions.length > 0) {
-			verifiedData = (await runExtensions(customExtensions, {
-				...base,
-				data: verifiedData,
-			})) as typeof verifiedData;
-		}
-
-		if (!dangerously) {
-			if (write.operation === 'patch') {
-				assertNoFrozenColumns(columnsConfig, tableName, verifiedData);
-			}
-			if (write.operation === 'replace') {
-				assertFrozenColumnsUnchanged(columnsConfig, tableName, data, verifiedData);
-			}
-		}
-
-		if (links) {
-			if (customExtensions.length > 0) {
-				links.assertNoCopyColumns(tableName, verifiedData, write.operation, 'extension');
-			}
-			verifiedData = await links.fillCopies(ctx.db as any, tableName, verifiedData, write);
-		}
-
-		if (builtins.uniqueRow) {
-			verifiedData = await builtins.uniqueRow.verify({ ...base, data: verifiedData } as any);
-		}
-
-		if (builtins.uniqueColumn) {
-			verifiedData = await builtins.uniqueColumn.verify({ ...base, data: verifiedData } as any);
-		}
-
-		return verifiedData;
-	};
-
-	/** What one verified db writes with. */
-	type Session = {
-		/** The ctx rules get: its db is the verified one. */
-		ctx: MutationCtxForSchema<SD>;
-		/** The db the verified one writes to. */
-		writer: GenericDatabaseWriter<DataModel>;
-		/** How often each linked row is read before it's written. */
-		readsPerLinkedRow: number;
-		/** Writes the linked rows, once the row they follow is written. */
-		followUp: (plan: LinkPlan) => void | Promise<void>;
-	};
-
-	const writeInsert = async (
-		{ ctx, writer }: Session,
-		tableName: string,
-		data: Record<string, unknown>,
-		dangerously: boolean,
-	) => {
-		links?.assertNoCopyColumns(tableName, data, 'insert', 'caller');
-		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
-			operation: 'insert',
-			dangerously,
-		});
-		const verifiedData = await runChecks(
-			ctx,
-			tableName,
-			{ operation: 'insert' },
-			withColumns,
-			dangerously,
-		);
-		return await writer.insert(tableName as any, verifiedData as any);
-	};
-
-	const writePatch = async (
-		{ ctx, writer, readsPerLinkedRow, followUp }: Session,
-		tableName: string,
-		id: string,
-		data: Record<string, unknown>,
-		dangerously: boolean,
-	) => {
-		assertIdInTable(ctx, tableName, id);
-		links?.assertNoCopyColumns(tableName, data, 'patch', 'caller');
-		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
-			operation: 'patch',
-			dangerously,
-		});
-		const verifiedData = await runChecks(
-			ctx,
-			tableName,
-			{ operation: 'patch', id },
-			withColumns,
-			dangerously,
-		);
-		const plan = await links?.planChange(
-			ctx,
-			writer as unknown as LinkWriter,
-			tableName,
-			id,
-			{ operation: 'patch', data: verifiedData },
-			readsPerLinkedRow,
-		);
-		await writer.patch(tableName as any, id as any, verifiedData as any);
-		if (plan) await followUp(plan);
-	};
-
-	const writeReplace = async (
-		{ ctx, writer, readsPerLinkedRow, followUp }: Session,
-		tableName: string,
-		id: string,
-		data: Record<string, unknown>,
-		dangerously: boolean,
-	) => {
-		assertIdInTable(ctx, tableName, id);
-		links?.assertNoCopyColumns(tableName, data, 'replace', 'caller');
-		const current = (await ctx.db.get(tableName as any, id as any)) as Record<
-			string,
-			unknown
-		> | null;
-		if (!current) {
-			throw new Error(`replace: there is no document in [${tableName}] with id ${id}.`);
-		}
-		const withColumns = await applyColumnRules(columnsConfig, tableName, data, ctx, {
-			operation: 'replace',
-			dangerously,
-			current,
-		});
-		const verifiedData = await runChecks(
-			ctx,
-			tableName,
-			{ operation: 'replace', id },
-			withColumns,
-			dangerously,
-		);
-		const plan = await links?.planChange(
-			ctx,
-			writer as unknown as LinkWriter,
-			tableName,
-			id,
-			{ operation: 'replace', data: verifiedData, current },
-			readsPerLinkedRow,
-		);
-		await writer.replace(tableName as any, id as any, verifiedData as any);
-		if (plan) await followUp(plan);
-	};
-
-	const writeDelete = async (
-		{ ctx, writer, readsPerLinkedRow, followUp }: Session,
-		tableName: string,
-		id: string,
-	) => {
-		assertIdInTable(ctx, tableName, id);
-		const plan = await links?.planDelete(
-			ctx,
-			writer as unknown as LinkWriter,
-			tableName,
-			id,
-			readsPerLinkedRow,
-		);
-		await writer.delete(tableName as any, id as any);
-		if (plan) await followUp(plan);
-	};
-
-	/**
-	 * Triggers holds a lock while it runs a write, so linked rows can't be
-	 * written through it from inside that write. They wait here, and a trigger on
-	 * the `from` tables writes them once the lock is free. That trigger's ctx is
-	 * a copy of the one `wrapDb` made, so the symbol is still on it.
-	 */
-	type LinkState = { pending: LinkPlan[]; plannedDeletes: Set<string> };
-	const linkStateKey = Symbol('convex-verify: links');
-	const triggersWithLinks = new WeakSet<TriggersLike>();
-
-	const registerLinkTriggers = (triggers: TriggersLike) => {
-		if (!links || triggersWithLinks.has(triggers)) return;
-		triggersWithLinks.add(triggers);
-		for (const tableName of links.tablesWithDependents) {
-			triggers.register(tableName, async (ctx) => {
-				const state = ctx[linkStateKey] as LinkState | undefined;
-				for (const plan of state?.pending.splice(0) ?? []) {
-					await links.applyPlan(ctx.db, plan, {
-						refresh: true,
-						beforeDelete: (id) => state!.plannedDeletes.add(id),
-					});
-				}
-			});
-		}
-	};
+	// ─── wrapDb ──────────────────────────────────────────────────────────────
 
 	/**
 	 * Wraps a mutation ctx so `ctx.db.insert`, `ctx.db.patch`, `ctx.db.replace`
-	 * and `ctx.db.delete` run the rules and links. Use it in a custom mutation:
+	 * and `ctx.db.delete` run the rules. Use it in a custom mutation:
 	 * `customMutation(rawMutation, customCtx((ctx) => wrapDb(ctx)))`, or call it
 	 * in a handler: `const { db } = wrapDb(ctx)`.
 	 *
 	 * With convex-helpers Triggers, pass them in: `wrapDb(ctx, { triggers })`.
-	 * Your triggers then fire for every write, including the ones links make,
-	 * and writes made inside triggers are checked too.
+	 * Triggers then wrap the verified db, so writes made in triggers are checked
+	 * too. (`wrapDb(triggers.wrapDB(ctx))` would let them skip the rules.)
 	 *
 	 * Writes always take the table name; Convex's old id-only forms are refused.
 	 * The escape hatches `ctx.dangerouslyInsert/Patch/Replace()` live on `ctx`,
 	 * not `ctx.db`, because db wrappers such as Triggers rebuild `ctx.db` with
-	 * only Convex's methods. They lift `managedByConfigOnly` and `frozen`, and
-	 * extensions, links and uniqueness checks still run. With
-	 * `{ skipAllRules: true }` they skip convex-verify entirely.
+	 * only Convex's methods.
 	 */
 	const wrapDb = <Ctx extends { db: GenericDatabaseWriter<DataModel> }>(
 		ctx: Ctx,
 		options: { triggers?: TriggersLike } = {},
 	): VerifiedCtx<Ctx, SD, VC> => {
-		const inner = ctx.db;
-		const linkState: LinkState = { pending: [], plannedDeletes: new Set() };
+		const inner = ctx.db as unknown as GenericDatabaseWriter<any> & Reader;
+		const auth = (ctx as { auth?: unknown }).auth;
 
 		// Writes run one at a time, so rules see the writes before them even in a
 		// `Promise.all`: two inserts of the same unique value would otherwise both
 		// check before either writes.
 		let lastWrite: Promise<unknown> = Promise.resolve();
 		const oneAtATime = <T>(write: () => Promise<T>): Promise<T> => {
-			const result = lastWrite.then(write);
-			lastWrite = result.catch(() => {});
-			return result;
+			const done = lastWrite.then(write);
+			lastWrite = done.catch(() => {});
+			return done;
 		};
 
-		const buildDb = (session: () => Session, run: <T>(write: () => Promise<T>) => Promise<T>) => ({
+		const rules = (tableName: string, write: Write, value: unknown, skip: ReadonlySet<RuleName>) =>
+			runRules(inner, auth, tableName, write, value as Data, skip, 'write');
+
+		const db = {
 			get: inner.get.bind(inner),
 			query: inner.query.bind(inner),
 			normalizeId: inner.normalizeId.bind(inner),
 			system: inner.system,
-			vars: inner.vars,
+			vars: (inner as { vars?: unknown }).vars,
 			async insert(...args: unknown[]) {
 				const [tableName, value] = tableFormArgs('insert', args, 2);
-				return await run(async () =>
-					isMarkedSkipAllRules(value)
-						? await inner.insert(tableName as any, value as any)
-						: await writeInsert(
-								session(),
-								tableName,
-								value as Record<string, unknown>,
-								isMarkedDangerous(value),
-							),
-				);
+				const skip: SkipMark = skipMarkOf(value);
+				return await oneAtATime(async () => {
+					if (skip === 'all') return await inner.insert(tableName, value as any);
+					const { data } = await rules(tableName, { operation: 'insert' }, value, skip);
+					return await inner.insert(tableName, data as any);
+				});
 			},
 			async patch(...args: unknown[]) {
-				const [tableName, id, value] = tableFormArgs('patch', args, 3);
-				await run(async () =>
-					isMarkedSkipAllRules(value) || isMarkedCopyWrite(value)
-						? await inner.patch(tableName as any, id as any, value as any)
-						: await writePatch(
-								session(),
-								tableName,
-								id as string,
-								value as Record<string, unknown>,
-								isMarkedDangerous(value),
-							),
-				);
+				const [tableName, id, value] = tableFormArgs('patch', args, 3) as [string, string, unknown];
+				const skip: SkipMark = skipMarkOf(value);
+				await oneAtATime(async () => {
+					if (skip === 'all') return await inner.patch(tableName, id as any, value as any);
+					assertIdInTable(inner, tableName, id);
+					const { data } = await rules(tableName, { operation: 'patch', id }, value, skip);
+					await inner.patch(tableName, id as any, data as any);
+				});
 			},
 			async replace(...args: unknown[]) {
-				const [tableName, id, value] = tableFormArgs('replace', args, 3);
-				await run(async () =>
-					isMarkedSkipAllRules(value)
-						? await inner.replace(tableName as any, id as any, value as any)
-						: await writeReplace(
-								session(),
-								tableName,
-								id as string,
-								value as Record<string, unknown>,
-								isMarkedDangerous(value),
-							),
-				);
+				const [tableName, id, value] = tableFormArgs('replace', args, 3) as [string, string, unknown];
+				const skip: SkipMark = skipMarkOf(value);
+				await oneAtATime(async () => {
+					if (skip === 'all') return await inner.replace(tableName, id as any, value as any);
+					assertIdInTable(inner, tableName, id);
+					const current = await loadForReplace(inner, tableName, id);
+					const { data } = await rules(tableName, { operation: 'replace', id, current }, value, skip);
+					await inner.replace(tableName, id as any, data as any);
+				});
 			},
 			async delete(...args: unknown[]) {
-				const [tableName, id] = tableFormArgs('delete', args, 2);
-				await run(async () =>
-					// A delete that's already part of a plan: its own links are in it too.
-					linkState.plannedDeletes.delete(id as string)
-						? await inner.delete(tableName as any, id as any)
-						: await writeDelete(session(), tableName, id as string),
-				);
+				const [tableName, id] = tableFormArgs('delete', args, 2) as [string, string];
+				await oneAtATime(async () => {
+					assertIdInTable(inner, tableName, id);
+					const [blocked] = await deleteErrors(inner, tableName, id);
+					if (blocked) throw new ConvexError(blocked as any);
+					await inner.delete(tableName, id as any);
+				});
 			},
-		});
+		};
 
-		const writeLinkedRowsNow = (plan: LinkPlan) =>
-			links!.applyPlan(inner as unknown as LinkWriter, plan, { refresh: false });
-
-		// Extensions and value functions see a verified db too, so a write an
-		// extension makes is checked. It writes straight to the inner db, and runs
-		// inside another write, so it can't wait its turn.
-		const checksDb = buildDb(
-			() => ({ ctx: checksCtx, writer: inner, readsPerLinkedRow: 1, followUp: writeLinkedRowsNow }),
-			(write) => write(),
-		);
-		const checksCtx = { ...ctx, db: checksDb } as unknown as MutationCtxForSchema<SD>;
-
-		const { triggers } = options;
-		const db = buildDb(
-			() => ({
-				ctx: checksCtx,
-				writer: inner,
-				readsPerLinkedRow: triggers ? 2 : 1,
-				followUp: triggers ? (plan) => void linkState.pending.push(plan) : writeLinkedRowsNow,
-			}),
-			oneAtATime,
-		);
-
-		const verified = { ...ctx, db, ...escapeHatches, [linkStateKey]: linkState };
-		if (triggers) registerLinkTriggers(triggers);
-		return (triggers ? triggers.wrapDB(verified) : verified) as unknown as VerifiedCtx<Ctx, SD, VC>;
+		const verified = { ...ctx, db, ...escapeHatches };
+		return (options.triggers ? options.triggers.wrapDB(verified) : verified) as unknown as VerifiedCtx<
+			Ctx,
+			SD,
+			VC
+		>;
 	};
 
-	return {
-		wrapDb,
-		verify,
-		config,
-	};
+	return { wrapDb, verify };
 };

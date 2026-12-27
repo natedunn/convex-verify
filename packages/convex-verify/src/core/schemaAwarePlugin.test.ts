@@ -15,7 +15,7 @@ describe("schema-aware extensions", () => {
 	it("narrows data from tableName and operation", async () => {
 		const t = convexTest(schema, modules);
 
-		const normalizeEmail = createExtension<typeof schema>((input) => {
+		const normalizeEmail = createExtension(schema, (input) => {
 			if (input.tableName !== "users") {
 				return input.data;
 			}
@@ -62,7 +62,7 @@ describe("schema-aware extensions", () => {
 	it("supports typed direct verify calls when needed", async () => {
 		const t = convexTest(schema, modules);
 
-		const normalizeEmail = createExtension<typeof schema>((input) => {
+		const normalizeEmail = createExtension(schema, (input) => {
 			if (input.tableName !== "users") {
 				return input.data;
 			}
@@ -162,7 +162,7 @@ function assertSchemaAwareExtensionTypes(
 	>,
 	userId: GenericId<"users">,
 ) {
-	const normalizeEmail = createExtension<typeof schema>((input) => {
+	const normalizeEmail = createExtension(schema, (input) => {
 		if (input.tableName !== "users") {
 			return input.data;
 		}

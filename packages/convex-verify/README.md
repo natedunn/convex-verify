@@ -1,15 +1,18 @@
 # convex-verify
 
-Drop in and composable utilities for validating, transforming, and protecting writes in your Convex database.
+A data integrity checker for Convex writes. Declare the rules once, typed from your schema, and `ctx.db` refuses any write that breaks them.
+
+convex-verify checks; it doesn't write for you. The data a write stores is what your code passed, plus what your [extensions](#extensions) return. Extensions are the one place that writes, and you write them.
 
 ## Features
 
-- **Type-safe writes** - Full TypeScript inference for your schema
-- **Verified `ctx.db`** - `ctx.db.insert/patch/replace/delete` run the rules; you keep writing plain Convex code, Triggers included
-- **Column rules** - Give columns a value, let only the config write them, or freeze them after insert
-- **Unique constraints** - Enforce unique rows and columns using your indexes
-- **Links** - Keep copied columns in sync across tables, and say what a delete does to the rows that point at it
-- **Extensible** - Create your own validation and mutation extensions
+- **Verified `ctx.db`**: `ctx.db.insert/patch/replace/delete` run the rules, and you keep writing plain Convex code, Triggers included
+- **Column rules**: keep a column out of callers' hands (`protectFromCaller`), or lock it after insert (`lockAfterInsert`)
+- **Unique constraints**: unique rows and columns, using your indexes
+- **Links**: refuse an id that points at a missing row, and a delete that would leave rows pointing at nothing
+- **Checks without a write**: dry runs, direct uniqueness checks, and audits of the data already there
+- **Extensions**: your own checks and transforms, run inside every write
+- **Type-safe**: every rule is checked against your schema, and blocked columns are TypeScript errors
 
 ## Installation
 
@@ -27,7 +30,7 @@ To wrap `ctx.db` once for every mutation, also install [convex-helpers](https://
 
 ## Using with AI agents
 
-convex-verify ships an [agent skill](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify) for coding agents (Claude Code, Codex, Cursor, Antigravity and others). It has step-by-step guides for three cases: starting a new app, adding convex-verify to an existing app with data, and upgrading from 1.x.
+convex-verify ships an [agent skill](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify) for coding agents (Claude Code, Codex, Cursor, Antigravity and others). It has step-by-step guides for starting a new app, adding convex-verify to an existing app with data, and upgrading from 1.x or 2.x.
 
 ```bash
 npx skills add natedunn/convex-verify   # install it from GitHub
@@ -42,36 +45,37 @@ An agent without skills support can read `node_modules/convex-verify/skills/conv
 
 ```ts
 // convex/verify.ts
-import { verifyConfig, type ColumnValueCtx } from "convex-verify";
+import { createExtension, verifyConfig } from "convex-verify";
 import { ConvexError } from "convex/values";
 
 import schema from "./schema";
 
-export const { wrapDb, verify, config } = verifyConfig(schema, {
-	columns: {
-		posts: {
-			status: { value: "draft" },
-			views: { value: 0 },
-			authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
-			updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-		},
-	},
-
-	uniqueRow: {
-		posts: ["by_author_slug"],
-	},
-
-	uniqueColumn: {
-		users: ["by_email", "by_username"],
-	},
+// The signed-in user writes a post, and every write stamps updatedAt.
+const stampPosts = createExtension(schema, async (input) => {
+	if (input.tableName !== "posts") return input.data;
+	const updatedAt = Date.now();
+	if (input.operation === "insert") {
+		const identity = await input.ctx.auth.getUserIdentity();
+		if (!identity) throw new ConvexError("Not signed in");
+		return { ...input.data, authorId: identity.subject, updatedAt };
+	}
+	return { ...input.data, updatedAt };
 });
 
-async function signedInUserId(ctx: ColumnValueCtx) {
-	const identity = await ctx.auth.getUserIdentity();
-	if (!identity) throw new ConvexError("Not signed in");
-	return identity.subject;
-}
+export const { wrapDb, verify } = verifyConfig(schema, {
+	// Callers can't pass these: the extension writes them.
+	protectFromCaller: { posts: ["authorId", "updatedAt"] },
+	// Set on insert, then nobody changes them, extensions included.
+	lockAfterInsert: { posts: ["authorId", "orgId"] },
+
+	uniqueRow: { posts: ["by_author_slug"] },
+	uniqueColumn: { users: ["by_email", "by_username"] },
+
+	extensions: [stampPosts],
+});
 ```
+
+`authorId` is in both lists, so it's written once, by the extension, and never changes.
 
 ### 2. Wrap `ctx.db` once
 
@@ -101,21 +105,19 @@ import { v } from "convex/values";
 import { mutation } from "./functions";
 
 export const createPost = mutation({
-	args: { title: v.string(), slug: v.string() },
+	args: { title: v.string(), slug: v.string(), orgId: v.string() },
 	handler: async (ctx, args) => {
-		// status and views have a value, so they're optional.
-		// authorId and updatedAt are written by the config: you can't pass them.
-		return await ctx.db.insert("posts", { title: args.title, slug: args.slug });
+		// authorId and updatedAt are written by the extension: you can't pass them.
+		return await ctx.db.insert("posts", args);
 	},
 });
 
 export const updatePost = mutation({
 	args: { id: v.id("posts"), title: v.string() },
 	handler: async (ctx, args) => {
-		// updatedAt is written again automatically.
 		await ctx.db.patch("posts", args.id, {
 			title: args.title,
-			// authorId: "someone_else", // TypeScript error, and a runtime error from untyped code
+			// orgId: "another_org", // TypeScript error, and a COLUMN_RULE_ERROR from untyped code
 		});
 	},
 });
@@ -129,23 +131,22 @@ Without convex-helpers, wrap the ctx at the top of each handler instead: `const 
 
 What `wrapDb(ctx)` returns, and so what a handler gets from a mutation in `./functions`:
 
-| On `ctx`                                     | What it does                                                                                      |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `ctx.db.insert` / `patch` / `replace`        | Writes through the rules: column rules, then extensions, then links, then uniqueness checks       |
-| `ctx.db.delete`                              | Checks that the id belongs to the named table, then applies each link's `onDelete`                |
-| `ctx.db.get` / `query` / `normalizeId` / `system` | Convex's own reads                                                                           |
-| `ctx.dangerouslyInsert` / `Patch` / `Replace` | Escape hatch: may also set `managedByConfigOnly` and `frozen` columns. Everything else still runs. With `{ skipAllRules: true }`, Convex's own write: convex-verify is skipped entirely |
+| On `ctx`                                          | What it does                                                                                     |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `ctx.db.insert` / `patch` / `replace`             | Writes through the rules: column rules, extensions, links, then uniqueness                       |
+| `ctx.db.delete`                                   | Checks that the id belongs to the named table, then refuses it while a link has rows pointing at the row |
+| `ctx.db.get` / `query` / `normalizeId` / `system` | Convex's own reads                                                                               |
+| `ctx.dangerouslyInsert` / `Patch` / `Replace`     | Escape hatches: the same write with the rules you name skipped, or every rule with `{ skipAllRules: true }`. See [Escape hatches](#escape-hatches) |
 
 - **Writes take the table name.** `ctx.db.patch("posts", id, value)`; the old id-only forms are refused.
-- **The escape hatches are on `ctx`, not `ctx.db`,** because db wrappers such as Triggers rebuild `ctx.db` with only Convex's methods. They write through `ctx.db`, so Triggers see them. Call them as methods of `ctx`, not destructured. See [Escape hatches](#escape-hatches).
+- **The escape hatches are on `ctx`, not `ctx.db`,** because db wrappers such as Triggers rebuild `ctx.db` with only Convex's methods. They write through `ctx.db`, so Triggers see them. Call them as methods of `ctx`, not destructured.
 - **Helper functions** take `MutationCtx` from `./functions`. A helper typed with Convex's own `MutationCtx` still accepts the verified ctx, but inside it TypeScript checks writes as Convex's; the rules still run.
-- **Extensions** get a ctx whose `db` is the verified one, so a write an extension makes is checked too. It doesn't go through Triggers.
-- **Writes on one `ctx` run one at a time,** in the order you call them, even inside a `Promise.all`. So two inserts of the same unique value in one `Promise.all` can't both pass.
+- **Writes on one `ctx` run one at a time,** in the order you call them, even inside a `Promise.all`. Each write checks uniqueness before it writes, so two inserts of the same unique value started together could otherwise both pass the check. Reads aren't queued.
 - **A raw `mutation` from `./_generated/server` skips the rules,** like any unwrapped `ctx.db`. See [ESLint](#eslint) to keep mutations on the verified ctx.
 
 ### With Triggers
 
-With [convex-helpers Triggers](https://github.com/get-convex/convex-helpers#triggers), pass them to `wrapDb`. Triggers then fire for every write, including the ones [links](#links) make. Writes made in trigger handlers are checked too, and trigger handlers get the verified types:
+With [convex-helpers Triggers](https://github.com/get-convex/convex-helpers#triggers), pass them to `wrapDb`. Triggers then fire for every write. Writes made in trigger handlers are checked too, and trigger handlers get the verified types:
 
 ```ts
 // convex/functions.ts
@@ -174,6 +175,20 @@ export const internalMutation = customMutation(rawInternalMutation, verified);
 export type MutationCtx = CustomCtx<typeof mutation>;
 ```
 
+### Extensions or Triggers?
+
+Both run your code on writes. They do different jobs:
+
+|                      | Extension                                                     | Trigger (convex-helpers)                                      |
+| -------------------- | ------------------------------------------------------------- | ------------------------------------------------------------- |
+| Runs                 | Before the write, inside the rules                            | After the write                                               |
+| Gets                 | The row about to be written                                   | The change: the old and new document                          |
+| Can change           | Only that row: what it returns is what gets written           | Any row, through its own `ctx.db` writes (which are checked)  |
+| Its `ctx.db`         | Read-only                                                     | The verified db                                               |
+| Use it for           | Normalizing, stamping columns, refusing a write               | Denormalized counts, logs, keeping other tables in step       |
+
+So `updatedAt` belongs in an extension, and a post's comment count in a trigger. A trigger can't clean up before a link checks a delete: it runs after the delete was already refused. See [Cleaning up before a delete](#cleaning-up-before-a-delete).
+
 ### ESLint
 
 These rules keep mutations on the verified ctx, and make each escape hatch carry a reason:
@@ -197,7 +212,7 @@ These rules keep mutations on the verified ctx, and make each escape hatch carry
 			...["dangerouslyInsert", "dangerouslyPatch", "dangerouslyReplace"].map((property) => ({
 				object: "ctx",
 				property,
-				message: "Escape hatch: it skips managedByConfigOnly and frozen, or every rule with { skipAllRules: true }. Add an eslint-disable comment with the reason.",
+				message: "Escape hatch: it skips the rules it names, or every rule with { skipAllRules: true }. Add an eslint-disable comment with the reason.",
 			})),
 		],
 	},
@@ -210,143 +225,111 @@ These rules keep mutations on the verified ctx, and make each escape hatch carry
 
 ### `verifyConfig(schema, config)`
 
-Main configuration function. It accepts inline schema-aware config and returns `wrapDb` plus a direct `verify` registry.
-
 ```ts
-const { wrapDb, verify, config } = verifyConfig(schema, {
-  columns?: {
-    posts?: { status?: { value: "draft" }; authorId?: { frozen: true } };
-  },
-  uniqueRow?: {
-    posts?: ["by_author_slug"];
-  },
-  uniqueColumn?: {
-    users?: ["by_email", "by_username"];
-  },
-  links?: [
-    { from: "profiles", to: "posts", linkColumn: "authorProfileId", onDelete: "cascade" },
-  ],
-  extensions?: Extension[],
+const { wrapDb, verify } = verifyConfig(schema, {
+  protectFromCaller?: { posts?: ["authorId", "updatedAt"] },
+  lockAfterInsert?: { posts?: ["orgId"] },
+  uniqueRow?: { posts?: ["by_author_slug"] },
+  uniqueColumn?: { users?: ["by_email", "by_username"] },
+  links?: [{ from: "profiles", to: "posts", linkColumn: "authorProfileId" }],
+  extensions?: [createExtension(schema, fn)],
 });
 ```
 
-#### Returns
+Every key is checked against your schema: an unknown table, column or index is a TypeScript error, and a runtime error from untyped code.
 
-| Function/Value | Description                                                                   |
-| -------------- | ----------------------------------------------------------------------------- |
-| `wrapDb`       | Wraps a mutation ctx so `ctx.db` runs the rules (see [The verified ctx](#the-verified-ctx)) |
-| `verify`       | Direct verifier functions for the configured rules, plus `findViolations` (see [Finding existing duplicates](#finding-existing-duplicates)) and, with `links`, the audits in [Existing data](#existing-data) |
-| `config`       | Passive typed snapshot of the built-in config that was passed in              |
+| Returns  | Description                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| `wrapDb` | Wraps a mutation ctx so `ctx.db` runs the rules (see [The verified ctx](#the-verified-ctx))       |
+| `verify` | Checks without a write: [dry runs](#dry-runs), [`uniqueColumn` / `uniqueRow`](#checking-uniqueness-directly) if configured, [`findViolations`](#finding-existing-duplicates), and [`findBrokenLinks`](#existing-data) with `links` |
+
+### Order of a write
+
+Every rule of a write runs before the write, in this order. The first that fails throws, and nothing is written.
+
+1. **`protectFromCaller`**: the caller passed a protected column
+2. **`lockAfterInsert`** on what the caller passed (patch, replace)
+3. **`extensions`**, in array order
+4. **`lockAfterInsert`** on what the extensions returned (patch, replace)
+5. **`links`**: each link column the write sets points at a row that exists
+6. **`uniqueRow`**, then **`uniqueColumn`**
+7. the write
+
+`ctx.db.delete` checks the id's table and the links that point at the table, then deletes.
 
 ---
 
-## `columns`
+## Column rules
 
-Rules for single columns, typed from your schema. Each column gets one way to give it a value, plus two yes/no flags:
+Two lists of columns, typed from your schema:
 
 ```ts
 const { wrapDb } = verifyConfig(schema, {
-	columns: {
-		posts: {
-			status: { value: "draft" },
-			visibility: { value: "private", frozen: true },
-			orgId: { frozen: true },
-			authorId: { value: signedInUserId, managedByConfigOnly: true, frozen: true },
-			updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-		},
-	},
+	protectFromCaller: { posts: ["authorId", "updatedAt"] },
+	lockAfterInsert: { posts: ["authorId", "orgId"] },
+	extensions: [stampPosts],
 });
 ```
 
-| Rule                        | What it does                                                                                                     |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `value`                     | The column's value, static or a function. On insert it's used when the caller leaves the column out.             |
-| `managedByConfigOnly: true` | The caller can never pass the column. Its `value` is written on insert and again on every patch.                 |
-| `frozen: true`              | Nobody can change the column after insert. It always wins, so `managedByConfigOnly` + `frozen` is written once. |
+| Rule                | What it means                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------------- |
+| `protectFromCaller` | Callers can't pass the column, on any write. An extension writes it.                              |
+| `lockAfterInsert`   | The column is set on insert, then nobody changes it, extensions included.                         |
+| both                | An extension sets it on insert, and it never changes: a row's author, its creation time.         |
 
 What each write does:
 
-- **`ctx.db.insert`** fills every column with a `value` that the caller left out (or passed as `undefined`, like a JavaScript default parameter). `managedByConfigOnly` columns always get their value.
-- **`ctx.db.patch`** never fills plain values: values fill documents, not changes. It writes `managedByConfigOnly` columns again, unless they're `frozen`.
-- **`ctx.db.replace`** writes a whole document over an existing one, as in plain Convex: fields you leave out are removed. It takes the same input as `insert` and fills values the same way. `frozen` columns can't be passed and keep their stored value (their `value` never runs again), and `managedByConfigOnly` columns that aren't frozen are written again, as on a patch. So leaving a column out only removes it when it has no rule.
-- **Passing a column a rule blocks** is a TypeScript error, and a `ConvexError` with code `COLUMN_RULE_ERROR` from untyped code. Nothing is stripped silently. The error names the rule and the escape hatch, e.g. `"orgId" is frozen: it can't change after insert. Use ctx.dangerouslyPatch() to change it.` On a patch, passing a frozen column as `undefined` counts as a change too, since it would remove the field.
+| | `ctx.db.insert` | `ctx.db.patch` | `ctx.db.replace` |
+| --- | --- | --- | --- |
+| `protectFromCaller` | Refused from the caller; optional in the type, since an extension writes it | Refused from the caller | Refused from the caller |
+| `lockAfterInsert` | Set by the caller or an extension | Refused, from the caller or an extension, even as `undefined` (that would remove it) | Keeps its stored value. Refused from the caller, even unchanged; an extension may not change it |
 
-### Value functions
-
-A `value` can be a function, sync or async. It gets `ctx` with `auth` (who is signed in) and a `db` it can only read (`get`, `query`, `normalizeId`, `system`). It can't write anything: what it returns is the value for its own column.
-
-```ts
-import type { ColumnValueCtx } from "convex-verify";
-
-async function signedInUserId(ctx: ColumnValueCtx) {
-	const identity = await ctx.auth.getUserIdentity();
-	if (!identity) throw new ConvexError("Not signed in");
-	return identity.subject;
-}
-```
-
-A plain `value` function only runs when the caller left the column out, so its reads only happen when needed. A `managedByConfigOnly` column's function runs on every insert, and on every patch unless the column is frozen.
+- **Nothing is stripped silently.** A blocked column is a TypeScript error, and a `ConvexError` with code `COLUMN_RULE_ERROR` from untyped code. The error names the rule and the way around it, e.g. `posts.orgId is in lockAfterInsert: it can't change after insert. Leave it out. To change it anyway, use ctx.dangerouslyPatch(..., { skip: ["lockAfterInsert"] }).`
+- **On insert and replace, `undefined` counts as left out.** On a patch it removes the field, so it counts as a change.
+- **`ctx.db.replace` removes the fields you leave out,** as in plain Convex, except locked columns, which it carries over. A protected column that isn't locked is removed unless an extension writes it.
+- **A rule never writes a value.** Defaults, timestamps and the signed-in author come from an [extension](#extensions), or from the caller.
 
 ### Types
 
-- `managedByConfigOnly` columns are blocked in `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`, and `frozen` columns in `ctx.db.patch` and `ctx.db.replace`. A blocked column is typed `ManagedColumnBlocked` or `FrozenColumnBlocked`, which no value fits. So passing one is a type error, even inside a forwarded object or a spread like `ctx.db.patch("posts", id, args)`. The one gap is a literal `undefined`, which TypeScript allows on an optional key: on a patch the runtime still refuses it.
-- Columns with a `value` are optional in `ctx.db.insert` and `ctx.db.replace`.
-- Each `value` is checked against the column's type, and `managedByConfigOnly` without a `value` is a type error (nothing could ever write the column).
+A blocked column stays in the input type, as `ProtectedColumnBlocked` or `LockedColumnBlocked`, which no value fits. So passing one is a type error, even inside a forwarded object or a spread like `ctx.db.patch("posts", id, args)`. The one gap is a literal `undefined`, which TypeScript allows on an optional key: on a patch, the runtime still refuses it for a locked column.
 
 ### Escape hatches
 
-`ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()` are on the verified `ctx`. They write through `ctx.db`, so Triggers still see them.
-
-**By default** they let you pass `managedByConfigOnly` and `frozen` columns. Nothing else is lifted: extensions, links and uniqueness checks still run, and [copies](#copies) can't be passed. Columns you leave out are handled as in `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`. `dangerouslyInsert()` fills them from their `value`. `dangerouslyPatch()` and `dangerouslyReplace()` still rewrite `managedByConfigOnly` columns that aren't frozen, such as `updatedAt`, so pass the stored value to keep it. `dangerouslyReplace()` keeps a frozen column you leave out; pass it as `undefined` to remove it.
+`ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()` are on the verified `ctx`. They write through `ctx.db`, so Triggers still see them. The last argument says which rules to skip, and is required:
 
 ```ts
-// Import a post and keep its original author and timestamp.
-await ctx.dangerouslyInsert("posts", { ...imported, authorId: imported.authorId, updatedAt: imported.updatedAt });
+// Move a post to another org on purpose. Everything else still runs.
+await ctx.dangerouslyPatch("posts", id, { orgId: newOrgId }, { skip: ["lockAfterInsert"] });
 
-// Move a post to another org on purpose.
-await ctx.dangerouslyPatch("posts", id, { orgId: newOrgId });
+// Import a post with its original author and timestamp, without the extension restamping them.
+await ctx.dangerouslyInsert("posts", imported, { skip: ["protectFromCaller", "extensions"] });
 
-// Restore a post from a backup, exactly as it was.
-const { _id, _creationTime, ...saved } = backup;
-await ctx.dangerouslyReplace("posts", id, saved);
-```
-
-**With `{ skipAllRules: true }`** they skip convex-verify entirely: no column rules, no extensions, no links, no uniqueness checks. They take Convex's own input types, so nothing is filled in and every required column must be passed. Only your Triggers and Convex's schema validation still apply, unless the schema sets [`schemaValidation: false`](#schemavalidation-false). Use it for maintenance code the rules get in the way of: a cron or migration has no signed-in user for a value function or an ownership check to read, and shouldn't bump `updatedAt` on every row it touches.
-
-```ts
-// Backfill views on old posts without bumping updatedAt.
+// Backfill views on old posts: Convex's own write, as if convex-verify weren't there.
 await ctx.dangerouslyPatch("posts", post._id, { views: 0 }, { skipAllRules: true });
 ```
 
-| You want to…                                                       | Use                                     |
-| ------------------------------------------------------------------ | --------------------------------------- |
-| Set a protected column, but keep values, extensions and uniqueness | `ctx.dangerouslyPatch(table, id, value)` |
-| Write exactly what you pass, as if convex-verify weren't there     | `ctx.dangerouslyPatch(table, id, value, { skipAllRules: true })` |
+| Option                  | What it skips                                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `{ skip: [...] }`       | The rules you name: `"protectFromCaller"`, `"lockAfterInsert"`, `"extensions"`, `"links"`, `"uniqueRow"`, `"uniqueColumn"`. The rest run, and the types lift only the named column rules. |
+| `{ skipAllRules: true }` | All of convex-verify. It takes Convex's own input types, so every required column must be passed. Only your Triggers and Convex's schema validation still apply, unless the schema sets [`schemaValidation: false`](#schemavalidation-false). |
 
-Use them for rare, deliberate exceptions: seeding, imports, migrations, restoring backups, admin fixes. A product feature that routinely changes a frozen column is a sign the column shouldn't be frozen.
+- **A column in both lists needs both skipped** to change it: `{ skip: ["protectFromCaller", "lockAfterInsert"] }`.
+- **An extension still runs** unless you skip `"extensions"`. An extension that stamps `updatedAt` stamps it on an import too.
+- **`dangerouslyReplace` with `lockAfterInsert` skipped** keeps a locked column you leave out. Pass it as `undefined` to remove it.
+- **There's no `dangerouslyDelete`.** A delete that links refuse needs its dependents cleaned up first.
 
-`ctx.db.patch`, `ctx.db.replace` and the `dangerously*` methods check that the id belongs to the table you pass, and they write with Convex's table-checked `ctx.db.patch(tableName, id, value)` and `ctx.db.replace(tableName, id, value)`.
+Use them for rare, deliberate exceptions: seeds, imports, migrations, restoring backups, admin fixes. `{ skipAllRules: true }` is for maintenance code the rules get in the way of: a cron or migration has no signed-in user for an extension to read. A product feature that routinely changes a locked column is a sign the column shouldn't be locked.
 
-### Direct Verifier Calls
-
-`verify.columns` applies the rules and returns the data without writing it:
-
-```ts
-const draft = await verify.columns({ ctx, tableName: "posts", operation: "insert", schema, data });
-```
-
-The short form `verify.columns("posts", data)` is an insert without `ctx`, so it only works when the values it needs are static.
+`ctx.db.patch`, `ctx.db.replace`, `ctx.db.delete` and the escape hatches check that the id belongs to the table you pass, and write with Convex's table-checked `ctx.db.patch(tableName, id, value)` and friends.
 
 ---
 
 ## `uniqueRow`
 
-Enforces uniqueness across multiple columns using composite indexes (two or more fields). Useful for things like "unique slug per author" or "unique name per organization". For a single column, use `uniqueColumn`.
-
-### Usage
+Enforces uniqueness across multiple columns using indexes with two or more fields. Useful for things like "unique slug per author" or "unique name per organization". For a single column, use `uniqueColumn`.
 
 ```ts
-const { verify } = verifyConfig(schema, {
+const { wrapDb } = verifyConfig(schema, {
 	uniqueRow: {
 		posts: ["by_author_slug"], // Unique author + slug combination
 		projects: ["by_org_name"], // Unique org + name combination
@@ -379,10 +362,8 @@ A patch that doesn't touch any field of the index skips the check, since it can'
 
 Enforces uniqueness on single columns using one-field indexes. Useful for email addresses, usernames, slugs, etc. For a combination of fields, use `uniqueRow`.
 
-### Usage
-
 ```ts
-const { verify } = verifyConfig(schema, {
+const { wrapDb } = verifyConfig(schema, {
 	uniqueColumn: {
 		users: ["by_email", "by_username"],
 		organizations: ["by_slug"],
@@ -403,62 +384,37 @@ users: defineTable({
 	.index("by_handle", ["profile.handle"]), // checks the nested `profile.handle`
 ```
 
-TypeScript only accepts one-field indexes here (and indexes with two or more fields in `uniqueRow`). Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules.
-
-`uniqueColumn` has no options, so each entry is just an index name.
-
-### Direct Verifier Calls
-
-```ts
-await verify.uniqueColumn(ctx, "users", {
-	email: "alice@example.com",
-});
-```
-
-Patch checks use the document id:
-
-```ts
-await verify.uniqueColumn(ctx, "users", userId, {
-	username: "alice",
-});
-```
-
-Direct uniqueness verifier calls may use partial data. Only configured unique fields present in the payload are checked.
+TypeScript only accepts one-field indexes here (and indexes with two or more fields in `uniqueRow`), and `verifyConfig` throws on the wrong shape from untyped code. Convex's built-in `by_id` and `by_creation_time` indexes can't be used for uniqueness rules. `uniqueColumn` has no options, so each entry is just an index name.
 
 ---
 
 ## `links`
 
-A link says that rows in one table (`to`) point at a row in another (`from`) through an id column. It does two things for you:
+A link says that rows in one table (`to`) point at a row in another (`from`) through an id column. It checks two things on every write, and never writes a row itself:
 
-- **Synced copies.** Keep the author's name on each post, so a list needs no extra read per post, and have a rename update every post.
-- **Delete rules.** Say what happens to the posts when the profile is deleted, so nothing points at a row that's gone.
+- **The row it points at exists.** A write whose link column points at a row that doesn't exist is refused with `LINK_TARGET_MISSING`.
+- **Nothing is left pointing at a deleted row.** Deleting a row that rows still point at is refused with `LINK_DELETE_BLOCKED`.
+
+What happens to the rows that point at a deleted row (delete them, move them, keep them) is your app's code. The link checks that your code did it.
 
 ```ts
 // convex/schema.ts
 posts: defineTable({
 	title: v.string(),
-	// Optional, so a post can outlive its author.
-	authorProfileId: v.optional(v.id("profiles")),
-	// Copies of the author's profile.
-	authorUsername: v.optional(v.string()),
-	authorAvatarUrl: v.optional(v.string()),
+	authorProfileId: v.id("profiles"),
 }).index("by_author", ["authorProfileId"]),
+comments: defineTable({
+	postId: v.id("posts"),
+	text: v.string(),
+}).index("by_post", ["postId"]),
 ```
 
 ```ts
 // convex/verify.ts
 export const { wrapDb, verify } = verifyConfig(schema, {
 	links: [
-		{
-			from: "profiles",
-			to: "posts",
-			linkColumn: "authorProfileId",
-			copy: { username: "authorUsername", avatarUrl: "authorAvatarUrl" },
-			onDelete: { set: { authorUsername: "[deleted user]", authorAvatarUrl: undefined } },
-		},
-		{ from: "posts", to: "comments", linkColumn: "postId", onDelete: "cascade" },
-		{ from: "comments", to: "comments", linkColumn: "parentCommentId", onDelete: "cascade" },
+		{ from: "profiles", to: "posts", linkColumn: "authorProfileId" },
+		{ from: "posts", to: "comments", linkColumn: "postId" },
 	],
 });
 ```
@@ -466,156 +422,134 @@ export const { wrapDb, verify } = verifyConfig(schema, {
 Then write as usual:
 
 ```ts
-// authorUsername and authorAvatarUrl are filled from the profile. You can't pass them.
+// Refused with LINK_TARGET_MISSING if the profile doesn't exist.
 const postId = await ctx.db.insert("posts", { title: "Hi", authorProfileId: profileId });
 
-// Every post of this profile now says "nated".
-await ctx.db.patch("profiles", profileId, { username: "nated" });
+// Refused with LINK_DELETE_BLOCKED while the post has comments.
+await ctx.db.delete("posts", postId);
 
-// The posts stay, with authorUsername "[deleted user]" and no link or avatar.
-await ctx.db.delete("profiles", profileId);
-```
-
-| Option          | What it does                                                                                       |
-| --------------- | -------------------------------------------------------------------------------------------------- |
-| `from`          | The table the link points at                                                                       |
-| `to`            | The table that holds the link column                                                               |
-| `linkColumn`    | A `v.id(from)` column on `to`, optional or not. The schema needs an index that starts with it       |
-| `copy`          | `{ fromColumn: toColumn }`: columns to copy and keep in sync                                       |
-| `onDelete`      | Required: `"cascade"`, `"block"` or `{ set: { ... } }`                                             |
-| `maxDependents` | Refuse a change that reaches more than this many `to` rows through the link                        |
-
-Inserting a row whose link points at a row that doesn't exist throws `LINK_TARGET_MISSING`. So does changing the link to one.
-
-### Copies
-
-- **A copy always matches the row it's linked to, and is empty when the link is empty.** It's filled on insert, filled again when the link column changes, and rewritten when the source changes.
-- **Nobody writes a copy directly.** It's blocked in the types (`CopyColumnBlocked`), and refused at runtime with `LINK_COPY_COLUMN`, in the `dangerously*` methods too. Change the source instead.
-- **Want a snapshot?** To keep the author's name as it was when the post was written, use a normal column and set it yourself. Links never touch columns they don't copy into.
-- **Copying doesn't edit the row.** When a rename rewrites 500 posts, only the copy columns are written. The posts' column rules, extensions and uniqueness checks don't run, so `updatedAt` keeps the time of the last real edit. Your Triggers do fire.
-- **One hop.** A copy can't be the source of another copy: copy from the original table instead.
-- A copy column has the same type as its source, and is optional when the link can be empty. It can't have a `columns` rule or be in a uniqueness index. Put the link column in that index instead: it doesn't change when the source is renamed.
-
-### When a row is deleted
-
-| `onDelete`      | What happens to the `to` rows                                                                                        |
-| --------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `"cascade"`     | Deleted too, and then their own links' `onDelete` runs                                                               |
-| `"block"`       | The whole delete is refused while any exist (`LINK_DELETE_BLOCKED`)                                                  |
-| `{ set: {…} }`  | Kept. The link column is emptied, and each copy gets the value you list. `set` must list every copy: `undefined` empties it |
-
-- **A delete continues only through rows that are deleted.** Above, deleting a profile keeps its posts, so their comments stay. Deleting a post deletes its comments, and the replies to them.
-- **A row reached through two links:** `"block"` wins over `"cascade"`, which wins over `set`.
-- **Loops:** tables that cascade into each other in a circle are refused when the config is built. A table that links to itself, like replies, is fine. Each row is handled once.
-- **It's all or nothing.** The whole delete is planned before anything is written, so a refused delete changes nothing, even when you catch the error.
-
-There's no `dangerouslyDelete`: a delete that skips its links is how broken links appear.
-
-### Keeping data after a delete
-
-`set` writes only the values you list, so a link can't keep the author's real name once the profile is gone. That's on purpose: a copy always matches its source, so a copy with no source is a mistake the audits can find. When you want to keep data, use the primitive that says what you mean:
-
-| You want                                                                  | Use                                                                                       |
-| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| The value as it was when the row was written, like a name on an invoice    | A normal column you fill in yourself. Links never touch it, and it doesn't follow renames |
-| The author's name to stay on their posts after they leave                 | Don't delete the profile: deactivate it. The link stays, so the copies still follow it    |
-| The profile deleted, and the name kept                                     | Save the name to a normal column, then delete, in the same mutation                       |
-
-```ts
-// Deactivate instead of deleting: the posts keep the name, and lose the avatar.
-await ctx.db.patch("profiles", profileId, { deactivatedAt: Date.now(), avatarUrl: undefined });
-```
-
-To make sure nobody deletes a profile that still has posts, give the link `onDelete: "block"`.
-
-```ts
-// Keep the name in a normal column (formerAuthorName: v.optional(v.string())), then delete.
-const posts = await ctx.db
-	.query("posts")
-	.withIndex("by_author", (q) => q.eq("authorProfileId", profileId))
+// Delete what points at it first, then the post.
+const comments = await ctx.db
+	.query("comments")
+	.withIndex("by_post", (q) => q.eq("postId", postId))
 	.collect();
-for (const post of posts) {
-	await ctx.db.patch("posts", post._id, { formerAuthorName: post.authorUsername });
-}
-await ctx.db.delete("profiles", profileId);
+for (const comment of comments) await ctx.db.delete("comments", comment._id);
+await ctx.db.delete("posts", postId);
 ```
 
-It's one mutation, so if the delete is refused, the names aren't saved either.
+| Option       | What it does                                                                                  |
+| ------------ | --------------------------------------------------------------------------------------------- |
+| `from`       | The table the link points at                                                                  |
+| `to`         | The table that holds the link column                                                          |
+| `linkColumn` | A `v.id(from)` column on `to`, optional or not. The schema needs an index that starts with it |
+
+- **Inserts check every link column; a patch checks the link columns it sets.** An empty or `null` link column is fine.
+- **A row may point at itself,** as a reply thread's first comment might. That doesn't block its own delete.
+- **Rows meant to outlive what they point at** (history kept for undo, an audit log) aren't a link: leave the column unlinked, or copy what you need into a plain column.
+- **`{ skip: ["links"] }` and `{ skipAllRules: true }`** skip the target check on an escape hatch write. Nothing skips the delete check, since there's no `dangerouslyDelete`.
+
+### Cleaning up before a delete
+
+A link never deletes or changes other rows, so you write that part, in the same mutation and before the delete:
+
+- **A few dependents:** delete or relink them in the mutation, as above. Put it in a helper (`deletePost(ctx, postId)`) so every caller does the same.
+- **Many dependents:** Convex allows 16,000 writes per mutation, so delete them in [scheduled batches](#bulk-writes) and delete the parent in the last one. The link refuses the parent until the batches are done, so a batch that stops early can't leave rows pointing at nothing.
+- **Convex-helpers Triggers run after the write,** so a trigger can't clean up before the link checks the delete. Clean up in the mutation.
 
 ### Many-to-many
 
 An array of ids can't be a link column, because [Convex can't index into arrays](https://stack.convex.dev/relationship-structures-let-s-talk-about-schemas). Use a join table with one row per pair, and a link for each side:
 
 ```ts
-postTags: defineTable({ postId: v.id("posts"), tagId: v.id("tags"), tagName: v.string() })
+postTags: defineTable({ postId: v.id("posts"), tagId: v.id("tags") })
 	.index("by_post", ["postId"])
 	.index("by_tag", ["tagId"]),
 ```
 
 ```ts
 links: [
-	{ from: "posts", to: "postTags", linkColumn: "postId", onDelete: "cascade" },
-	{ from: "tags", to: "postTags", linkColumn: "tagId", copy: { name: "tagName" }, onDelete: "cascade" },
+	{ from: "posts", to: "postTags", linkColumn: "postId" },
+	{ from: "tags", to: "postTags", linkColumn: "tagId" },
 ],
 ```
 
 ### What links cost
 
-| Write                                | Extra work                                                                  |
-| ------------------------------------ | --------------------------------------------------------------------------- |
-| Insert, or a change of the link      | 1 read per link                                                             |
-| A change to a copied column          | 1 read of the row, 1 query per link, and 1 write per row whose copy changes |
-| A change to any other column         | Nothing                                                                     |
-| Delete                               | 1 query per link for each deleted row, and 1 write per row deleted or set   |
+| Write                                          | Extra work                                                    |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| Insert, or a patch or replace that sets a link | 1 read per link column it sets                                |
+| A patch that doesn't set a link column         | Nothing                                                       |
+| Delete                                         | 1 query per link that points at the table, reading at most 102 rows |
 
-All of it runs in your mutation, so it has to fit [Convex's limits](https://docs.convex.dev/production/state/limits): 16,000 documents written, 32,000 read and 4,096 queries. convex-verify counts the rows first and throws `LINK_LIMIT_EXCEEDED` before it writes anything if they don't fit in what's left. With Triggers, each linked row in a table that has triggers adds one or two reads of its own.
-
-So a link fits when a row has up to a few thousand dependents, and the copied columns change rarely. Otherwise:
-
-- **Don't copy columns that change often,** such as a "last seen" time. Every change rewrites every dependent.
-- **For a row with very many dependents,** store only the id and read the row when you need it, or delete its dependents in scheduled batches first.
-
-For TypeScript, links are cheap to check: 600 links on a 600-table schema add about a second. Editor suggestions inside `links` slow down once a config has hundreds of them.
-
-### Links and Triggers
-
-Pass your Triggers to `wrapDb`, as in [With Triggers](#with-triggers): `wrapDb(ctx, { triggers })`. They then fire for the rows links write and delete too, so an aggregate or audit log stays right.
-
-If the app already cascades or copies in a trigger, remove that code when you add the link. Keeping both is safe, but does the work twice.
+For TypeScript, links are cheap to check: 600 links on a 600-table schema add well under a second.
 
 ### Existing data
 
-Links only act on writes that go through the verified `ctx.db`. Rows from before the link, dashboard edits, `npx convex import`, plain Convex mutations and `{ skipAllRules: true }` skip them. Three functions on `verify` find and fix what those leave:
+Links only check writes that go through the verified `ctx.db`. Rows from before the link, dashboard edits, `npx convex import`, plain Convex mutations and `{ skipAllRules: true }` skip them. `verify.findBrokenLinks` finds what those leave:
 
-| Function                                          | What it does                                                                                             |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `verify.findStale(ctx, table, paginationOpts)`       | Lists copies that don't match: `{ id, column, linkColumn, expected, actual }`                            |
-| `verify.findBrokenLinks(ctx, table, paginationOpts)` | Lists links to rows that don't exist: `{ id, linkColumn, from, missingId }`                              |
-| `verify.repairCopies(ctx, table, doc)`               | Rewrites one row's copies. It never applies `onDelete`, so a broken link is left for you to decide about |
+| Function                                             | What it does                                                                                 |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `verify.findBrokenLinks(ctx, table, paginationOpts)` | Lists rows whose link points at a row that doesn't exist: `{ id, linkColumn, from, missingId }` |
 
-The first two are read-only and return Convex's own pagination result, like [`findViolations`](#finding-existing-duplicates): call one once per Convex function, and expect empty pages. Each reads the page, plus one read per linked row it finds there.
+It's read-only and returns Convex's own pagination result, like [`findViolations`](#finding-existing-duplicates): call it once per Convex function, and expect empty pages. It reads the page, plus one read per row it points at.
 
 ```ts
 // convex/audit.ts
-export const stalePosts = internalQuery({
+export const brokenComments = internalQuery({
 	args: { paginationOpts: paginationOptsValidator },
-	handler: (ctx, { paginationOpts }) => verify.findStale(ctx, "posts", paginationOpts),
+	handler: (ctx, { paginationOpts }) => verify.findBrokenLinks(ctx, "comments", paginationOpts),
 });
 ```
 
-To fill the copies of a whole table, for example right after adding a link, run `repairCopies` over it with the [migrations component](https://www.convex.dev/components/migrations):
+In tests, run it over every linked table after each test: it catches cleanup a function forgot, in every test and not only the link tests.
+
+---
+
+## Checks without a write
+
+### Dry runs
+
+`verify.dryRunInsert`, `dryRunPatch`, `dryRunReplace` and `dryRunDelete` run everything the write would, and write nothing. They take a query's ctx or a mutation's (anything with `auth` and a `db` that reads), so a form can ask before it submits:
 
 ```ts
-// convex/migrations.ts
-export const fillPostCopies = migrations.define({
-	table: "posts",
-	migrateOne: (ctx, post) => verify.repairCopies(ctx, "posts", post),
+// convex/posts.ts
+import { v } from "convex/values";
+import { query } from "./_generated/server";
+import { verify } from "./verify";
+
+export const checkNewPost = query({
+	args: { title: v.string(), slug: v.string(), orgId: v.string() },
+	handler: (ctx, args) => verify.dryRunInsert(ctx, "posts", args),
 });
 ```
 
-A copy you've just added to the schema has to be `v.optional(...)` until this has run.
+A dry run returns the data the write would store, after extensions, or every error it found:
 
-**Changing a `set` value later,** say from `"[deleted user]"` to `"[removed]"`? Rows deleted before still hold the old value, so `findStale` reports them and `repairCopies` empties them. To give them the new value, rewrite it in a migration with `ctx.dangerouslyPatch(table, id, value, { skipAllRules: true })`.
+```ts
+{ ok: true, data: { title: "Hi", slug: "hi", orgId: "org_1", authorId: "user_1", updatedAt: 1767225600000 } }
+{ ok: false, errors: [{ code: "UNIQUE_ROW_VERIFICATION_ERROR", message: "posts already has a row with …", existingId: "k12…", … }] }
+```
+
+- **It collects every error,** where the write throws the first. A protected column and a duplicate slug come back together.
+- **An extension that throws a `ConvexError` stops the dry run,** since the checks after it need its data. It comes back as `EXTENSION_ERROR`, with the extension's own error in `data`.
+- **It takes `{ skip: [...] }`,** like the escape hatches, to ask what a `dangerously*` write would do.
+- **`dryRunDelete(ctx, table, id)`** says whether a link would refuse the delete.
+- **An id from another table** comes back as `ID_TABLE_MISMATCH_ERROR` in `errors`.
+
+The result is only true at the moment it's read. The write checks again: two users can both see a slug as free, and the second write is still refused.
+
+### Checking uniqueness directly
+
+With `uniqueColumn` or `uniqueRow` configured, `verify.uniqueColumn` and `verify.uniqueRow` check one rule, and return `{ ok: true }` or `{ ok: false, errors }`. They take a query's ctx or a mutation's, and partial data: only the configured unique fields in it are checked.
+
+```ts
+// Is this email free?
+const result = await verify.uniqueColumn(ctx, "users", { email: "alice@example.com" });
+if (!result.ok) return { taken: true, errors: result.errors };
+
+// Would renaming this user conflict? Pass the id: the row doesn't conflict with itself.
+await verify.uniqueColumn(ctx, "users", userId, { username: "alice" });
+```
 
 ---
 
@@ -784,7 +718,7 @@ export const insertUsers = internalMutation({
 
 ### What a row costs
 
-Each verified insert reads the database once for each `uniqueColumn` and `uniqueRow` index on its table. Value functions, extensions and Triggers add their own reads. `users` above has two unique indexes, so one mutation fits about 2,000 rows. Without convex-verify, the same insert reads nothing.
+Each verified insert reads the database once for each `uniqueColumn` and `uniqueRow` index on its table, and once per link column it sets. Extensions and Triggers add their own reads. `users` above has two unique indexes, so one mutation fits about 2,000 rows. Without convex-verify, the same insert reads nothing.
 
 ### Bigger jobs: batch and reschedule
 
@@ -815,13 +749,13 @@ export const importUsers = internalMutation({
 });
 ```
 
-Keep the margin (`100` here) above what one row reads, counting your value functions, extensions and Triggers.
+Keep the margin (`100` here) above what one row reads, counting your extensions and Triggers.
 
 Each batch commits on its own, so the job is no longer all or nothing. A duplicate in the third batch stops the job and leaves the first two batches written.
 
 ### Writes that skip convex-verify
 
-`npx convex import`, the dashboard's data editor, and any mutation that doesn't use the wrapped ctx write straight to the database. No values are filled, no column rule or link runs, and nothing is checked for uniqueness. When the rules matter, import through a mutation like the ones above.
+`npx convex import`, the dashboard's data editor, and any mutation that doesn't use the wrapped ctx write straight to the database. No extension, column rule or link runs, and nothing is checked for uniqueness. When the rules matter, import through a mutation like the ones above.
 
 ---
 
@@ -875,14 +809,14 @@ export const viewsToNumbers = migrations.define({
 });
 ```
 
-**Most migrations should skip the rules.** Reshaping a column, backfilling and fixing old data aren't edits by a user. Through the rules, a managed column like `updatedAt` would be rewritten on every row, a frozen column couldn't change, and a value function would find nobody signed in.
+**Most migrations should skip the rules.** Reshaping a column, backfilling and fixing old data aren't edits by a user. Through the rules, an extension that stamps `updatedAt` would rewrite it on every row, a locked column couldn't change, and an extension that reads the signed-in user would find nobody.
 
-**Use the verified one when the writes must behave like your app's own,** for example a migration that renames usernames, where every post that copies the name has to follow. Each batch is one mutation, so the rows a link changes count towards that batch's limits. Lower the migration's `batchSize` if it throws `LINK_LIMIT_EXCEEDED`.
+**Use the verified one when the writes must behave like your app's own,** for example a migration that must be refused when a link points at a row that doesn't exist.
 
 **After a migration that skipped the rules,** check what it may have broken:
 
 - It changed a column in a unique index: run [`findViolations`](#finding-existing-duplicates) on that index.
-- It changed a link column or a column that a link copies: run [`findBrokenLinks` and `findStale`](#existing-data), and [`repairCopies`](#existing-data) to fix the copies.
+- It changed a link column or deleted rows: run [`findBrokenLinks`](#existing-data) on the tables that link to them.
 
 ### `schemaValidation: false`
 
@@ -892,181 +826,111 @@ convex-verify's rules don't depend on it: they run the same with it on or off. W
 - `{ skipAllRules: true }` writes, and migrations that skip the rules, which nothing else checks
 - dashboard edits and `npx convex import`
 
-A bad value in a copied column also spreads to every row that copies it. Leave schema validation on, and change columns with the steps above.
-
 ---
 
-## Upgrading from 1.x
+## Upgrading
 
-The [upgrade guide](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-1x.md) walks through it step by step, including the 1.0 wrapper API (`uniqueRowConfig(...)`, `plugins`, `createValidatePlugin`). It's written for agents but reads fine for people.
+The step-by-step guides are written for agents but read fine for people:
 
-`columns` replaces `defaultValues` and `protectedColumns`:
+- [From 2.x](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-2x.md)
+- [From 1.x](https://github.com/natedunn/convex-verify/tree/main/packages/convex-verify/skills/convex-verify/references/upgrade-from-1x.md), including the 1.0 wrapper API (`uniqueRowConfig(...)`, `plugins`, `createValidatePlugin`)
 
-| 1.x                                                           | 2.x                                                                                |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `defaultValues: { posts: { status: "draft" } }`               | `columns: { posts: { status: { value: "draft" } } }`                               |
-| `defaultValues: () => ({ posts: { createdAt: Date.now() } })` | `columns: { posts: { createdAt: { value: () => Date.now() } } }`                   |
-| `protectedColumns: { posts: ["authorId"] }`                   | `columns: { posts: { authorId: { frozen: true } } }`                               |
-| `verify.defaultValues("posts", data)`                         | `verify.columns("posts", data)` (static values) or `verify.columns({ ctx, ... })` |
-| `verify.protectedColumns(...)`                                | Removed: `ctx.db.patch` refuses frozen columns itself                              |
+### From 2.x to 3.0
+
+3.0 makes convex-verify a checker: it refuses writes and reports problems, and only your extensions write data. `columns`, which filled values, and the link options that wrote rows are gone.
+
+| 2.x                                                       | 3.0                                                                                       |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `columns: { posts: { status: { value: "draft" } } }`      | The caller passes `status`, or an extension writes it and `status` goes in `protectFromCaller` |
+| `{ value: fn, managedByConfigOnly: true }`                | `protectFromCaller: { posts: ["col"] }`, plus an extension that writes it                |
+| `{ frozen: true }`                                        | `lockAfterInsert: { posts: ["col"] }`                                                     |
+| `{ value: fn, managedByConfigOnly: true, frozen: true }`  | The column in both lists, plus an extension that writes it on insert                      |
+| `ColumnValueCtx` in a value function                      | `input.ctx` in the extension: the same `auth` and read-only `db`                          |
+| `verify.columns(...)`                                     | `verify.dryRunInsert(ctx, table, value)` (or `dryRunPatch` / `dryRunReplace`)             |
+| `ctx.dangerouslyPatch(table, id, value)`                  | `ctx.dangerouslyPatch(table, id, value, { skip: ["lockAfterInsert"] })`: name the rules   |
+| `onDelete: "block"`                                       | Remove it: every link refuses the delete                                                  |
+| `onDelete: "allow"`                                       | Remove the link: rows meant to outlive their target aren't a link                         |
+| `await verify.uniqueColumn(...)` throws                   | It returns `{ ok, errors }`: throw `new ConvexError(result.errors[0]!)` to keep the old behaviour |
+| `const { config } = verifyConfig(...)`                    | Removed: keep the object in a variable if you need it                                     |
+| `convex-verify/core`, `convex-verify/utils`               | `convex-verify`, the only entry point                                                     |
+| `createExtension<typeof schema>(fn)`                      | `createExtension(schema, fn)`                                                             |
 
 Behaviour changes to check:
 
-- **Writes go through `ctx.db`.** 1.x returned `insert(ctx, ...)` and `patch(ctx, ...)` helpers; 2.x returns `wrapDb`. Set up `convex/functions.ts` as in the [Quick Start](#quick-start), import `mutation` from it, and turn `insert(ctx, "posts", data)` into `ctx.db.insert("posts", data)` and `patch(ctx, "posts", id, data)` into `ctx.db.patch("posts", id, data)`. `dangerouslyPatch(ctx, ...)` becomes `ctx.dangerouslyPatch(...)`.
-- **`onFail` is removed.** It only existed on the helpers. A uniqueness `ConvexError` now carries the conflict in its `data` (`tableName`, `index`, the column or columns, and `existingId`): see [Error Handling](#error-handling).
-- **A patch throws instead of stripping.** In 1.x a protected column passed to `patch()` was silently removed, and `onFail` got `editableColumn`. In 2.x it's a `COLUMN_RULE_ERROR`. Code that relied on the stripping should stop sending the column, or use `ctx.dangerouslyPatch()`. TypeScript flags these calls, forwarded objects included.
-- **A default now applies when the caller passes `undefined` explicitly**, like a JavaScript default parameter.
-- **A function default ran for the whole config;** a `value` function runs per column, and only when it's needed.
-- **New:** [`links`](#links), `managedByConfigOnly` (columns only the config writes, such as `updatedAt` or the signed-in author), `ctx.db.replace` through the rules, and the escape hatches `ctx.dangerouslyInsert()` / `ctx.dangerouslyReplace()`, with `{ skipAllRules: true }` to skip every rule. In 1.x a `ctx.db.replace` skipped every rule. Extensions now also get `operation: "replace"`, with the whole document as `data`.
-
-Uniqueness fixes that can refuse writes that 1.x allowed:
-
-- **`uniqueColumn` reads the checked field from the index definition**, not the index name minus `by_`. An index like `by_userEmail` on `email` enforced nothing in 1.x.
-- **`uniqueColumn` only takes one-field indexes, and `uniqueRow` only takes indexes with two or more fields.** A compound index in `uniqueColumn` used to enforce its first field, or nothing if its name didn't match that field.
-- **Convex's `by_id` and `by_creation_time` indexes are rejected** in both.
-- **`queryExistingWithNullish` (a `uniqueRow` option) works now.** In 1.x it did nothing.
-- **`identifiers` is removed.** In 1.x a row that matched any listed field counted as the same document, so a duplicate could get in (two users with one email, because they shared a `clerkId`). Now only the row being patched counts. Delete the option, and write `uniqueColumn` entries as plain index names.
-- **Rows that are already duplicates raise a uniqueness error** when a write touches the indexed fields.
-- **A patch with an id from another table throws `ID_TABLE_MISMATCH_ERROR`.** In 1.x it patched that other document. Direct `verify.uniqueRow` / `verify.uniqueColumn` calls check the id too.
-
-Check every unique field for existing duplicates with [`verify.findViolations`](#finding-existing-duplicates), and resolve them.
-
-The 1.0 wrapper helpers (`defaultValuesConfig`, `protectedColumnsConfig`, `uniqueRowConfig`, `uniqueColumnConfig`) are gone. Pass plain objects instead.
+- **Extensions get a read-only `ctx.db`.** They change the row being written, and nothing else. An extension that wrote other rows becomes a Trigger, or code in the mutation.
+- **A protected column on a replace** is removed unless an extension writes it. A 2.x `managedByConfigOnly` column was rewritten from its `value`.
+- **A wrong index shape in `uniqueColumn` or `uniqueRow` throws when `verifyConfig` runs,** not on the first write.
+- **Uniqueness errors always carry the conflict:** `tableName`, `index`, `column` or `columns`, and `existingId` are no longer optional.
 
 ---
 
-## Custom Extensions
+## Extensions
 
-Custom extensions let you add your own validation and transformation logic that runs during `ctx.db.insert`, `ctx.db.patch` and `ctx.db.replace`.
+Extensions are your own code inside every write. **They're the only place convex-verify writes data:** an extension gets the row about to be written and returns it, changed or not. What it returns is what the rules check next, and what gets written.
 
-### Use Cases
+- **Normalize:** lowercase an email, trim a slug. They run before uniqueness, so `A@x.com` and `a@x.com` conflict.
+- **Stamp columns:** `updatedAt`, the signed-in author, a default status. Put them in `protectFromCaller` so callers can't pass them.
+- **Refuse a write:** throw a `ConvexError`, for a business rule or an authorization check.
 
-- **Authorization checks** - Verify the user has permission to create/modify a document
-- **Data validation** - Check that values meet business rules (e.g., positive numbers, valid URLs)
-- **Cross-field validation** - Ensure fields are consistent with each other
-- **Normalization / sanitization** - Lowercase emails, trim slugs, clean incoming strings
-- **External validation** - Check against external APIs or services
-- **Audit logging** - Log operations before they complete
+An extension changes only the row being written: its `ctx.db` can only read (`get`, `query`, `normalizeId`, `system`). To write other rows, use a [Trigger](#extensions-or-triggers) or the mutation itself.
 
-### Limitations
-
-- Extensions run **after** the column rules have been applied
-- Extensions **cannot modify types** - they can change runtime data, but not the TypeScript types
-- Extensions may **return modified data** - use this to sanitize, normalize, or enrich payloads
-- Custom extensions from `extensions: []` run **before** built-in `uniqueRow` / `uniqueColumn` configs
-- Extensions may write `managedByConfigOnly` columns (they're part of the config), but not change `frozen` ones during a patch or replace: that's a `COLUMN_RULE_ERROR`. Use `ctx.dangerouslyPatch()` or `ctx.dangerouslyReplace()` for that
-- Extension errors should use `ConvexError` for proper error handling on the client
-
-### Execution Order
-
-Custom extensions always run before built-in uniqueness checks.
-
-- `ctx.db.insert`: column rules → custom `extensions` → copies filled → `uniqueRow` → `uniqueColumn`
-- `ctx.db.patch`: column rules → custom `extensions` → frozen check → copies filled → `uniqueRow` → `uniqueColumn` → rows that copy from this one
-- `ctx.db.replace`: column rules (frozen columns carried over) → custom `extensions` → frozen check → copies filled → `uniqueRow` → `uniqueColumn` → rows that copy from this one
-- `ctx.db.delete`: each link's `onDelete`. Column rules and extensions don't run
-- `ctx.dangerouslyInsert()` / `ctx.dangerouslyPatch()` / `ctx.dangerouslyReplace()`: the same, with `managedByConfigOnly` and `frozen` lifted
-- The same with `{ skipAllRules: true }`: none of it
-
-Column rules are a preprocessing step, not an entry in the custom `extensions` array.
-
-### Creating an Extension
-
-Use `createExtension`. For schema-aware typing in the callback, pass the schema as the first argument:
+### Creating an extension
 
 ```ts
 import { createExtension } from "convex-verify";
-import { ConvexError } from "convex/values";
 
 const normalizeEmail = createExtension(schema, (input) => {
-	if (input.tableName !== "users") {
-		return input.data;
+	if (input.tableName !== "users") return input.data;
+	if (input.operation === "patch") {
+		return input.data.email === undefined
+			? input.data
+			: { ...input.data, email: input.data.email.toLowerCase().trim() };
 	}
-
-	if (input.operation === "insert") {
-		return {
-			...input.data,
-			email: input.data.email.toLowerCase().trim(),
-		};
-	}
-
-	return {
-		...input.data,
-		...(input.data.email !== undefined && {
-			email: input.data.email.toLowerCase().trim(),
-		}),
-	};
+	return { ...input.data, email: input.data.email.toLowerCase().trim() };
 });
 ```
 
-Use a single `input` parameter instead of destructuring when you want narrowing.
-That lets TypeScript narrow `data` from both `tableName` and `operation`: a whole document on `"insert"` and `"replace"`, only the changed fields on `"patch"`.
+Take a single `input` parameter instead of destructuring, so TypeScript narrows `data` from `tableName` and `operation`: a whole document on `"insert"` and `"replace"`, only the changed fields on `"patch"`. `createExtension(fn)`, without the schema, makes one that works on any table, with `data` typed `unknown`.
 
-### Extension Context
+On insert and replace, `data` is typed as the whole document, but protected columns aren't in it until an extension writes them: `createExtension` can't see the config. Don't read a protected column from `input.data` on insert.
 
-Your extension function receives:
+### What an extension gets
 
 ```ts
 type ExtensionInput = {
-	ctx: GenericMutationCtx; // The mutation ctx; its db is the verified one
-	tableName: string; // Table being operated on
+	ctx: { auth: Auth; db: GenericDatabaseReader }; // who is signed in, and a db that can only read
+	tableName: string;
 	operation: "insert" | "patch" | "replace";
-	patchId?: GenericId; // Document ID (patch and replace)
-	schema: SchemaDefinition; // Schema reference
-	data: unknown; // The data so far: column rules and earlier extensions have run
+	patchId?: GenericId; // the written row's id, on patch and replace
+	schema: SchemaDefinition;
+	data: unknown; // the row so far: what the caller passed, after earlier extensions
 };
 ```
 
-### Example: Required Fields
+On a replace, `data` is the whole new document, with locked columns already carried over.
 
-```ts
-const requiredFields = createExtension(schema, (input) => {
-	if (input.tableName !== "posts" || input.operation === "patch") {
-		return input.data;
-	}
-
-	for (const field of ["title", "content"] as const) {
-		if (!input.data[field]) {
-			throw new ConvexError({
-				code: "VALIDATION_ERROR",
-				message: `Missing required field: ${field}`,
-			});
-		}
-	}
-
-	return input.data;
-});
-```
-
-### Example: Async Authorization Check
+### Example: refusing a write
 
 ```ts
 const ownership = createExtension(schema, async (input) => {
-	if (input.tableName !== "posts" || input.operation !== "patch") {
-		return input.data;
-	}
+	if (input.tableName !== "posts" || input.operation === "insert") return input.data;
 
-	const doc = await input.ctx.db.get(input.tableName, input.patchId);
+	const post = await input.ctx.db.get("posts", input.patchId);
 	const identity = await input.ctx.auth.getUserIdentity();
-
-	if (doc?.authorId !== identity?.subject) {
-		throw new ConvexError({
-			code: "UNAUTHORIZED",
-			message: "You don't have permission to edit this document",
-		});
+	if (post?.authorId !== identity?.subject) {
+		throw new ConvexError({ code: "UNAUTHORIZED", message: "You can't edit this post." });
 	}
-
 	return input.data;
 });
 ```
 
-### Using Custom Extensions
+### Order
 
-Add extensions to the `extensions` array in your config:
+Extensions run in array order, after the caller's column rules and before links and uniqueness (see [Order of a write](#order-of-a-write)). A `lockAfterInsert` check runs again on what they return, so an extension can't change a locked column either. `{ skip: ["extensions"] }` on an escape hatch or a dry run leaves them out.
 
 ```ts
 const { wrapDb } = verifyConfig(schema, {
-	extensions: [requiredFields, ownership],
+	extensions: [normalizeEmail, ownership],
 });
 ```
 
@@ -1087,39 +951,35 @@ try {
 } catch (error) {
 	if (error instanceof ConvexError && error.data.code === "UNIQUE_COLUMN_VERIFICATION_ERROR") {
 		const { existingId } = error.data as UniqueColumnErrorData;
-		if (existingId) return ctx.db.normalizeId("users", existingId);
+		return ctx.db.normalizeId("users", existingId);
 	}
 	throw error;
 }
 ```
 
-An uncaught error reaches the client with this `data`, like any `ConvexError`.
+An uncaught error reaches the client with this `data`, like any `ConvexError`. To ask first instead of catching, use a [dry run](#dry-runs) or a [direct check](#checking-uniqueness-directly).
 
-### Error Types
+### Error codes
 
-The built-in rules throw `ConvexError` with these codes:
+A write throws a `ConvexError` with one of these codes; a dry run or direct check returns them in `errors`. Each has a `message`, and the type `VerifyErrorData` covers them all.
 
-- `COLUMN_RULE_ERROR` - A column rule refused the write (`data.column` names the column)
+- `COLUMN_RULE_ERROR` - A column rule refused the write (`data` has `rule`, `tableName`, `column`)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected (`data` has `tableName`, `index`, `columns`, `existingId`)
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected (`data` has `tableName`, `index`, `column`, `existingId`)
-- `LINK_COPY_COLUMN` - The write passed a copy column (`data.column`); change the row it's copied from instead
 - `LINK_TARGET_MISSING` - A link points at a row that doesn't exist (`data.column` is the link column)
-- `LINK_DELETE_BLOCKED` - Rows still point at the deleted row through a `"block"` link (`data.link` is `{ from, to, linkColumn }`)
-- `LINK_LIMIT_EXCEEDED` - The change reaches more linked rows than fit in this mutation, or than `maxDependents`. Nothing was written
-- `ID_TABLE_MISMATCH_ERROR` - A patch, replace or delete was given an id from a different table
+- `LINK_DELETE_BLOCKED` - Rows still point at the deleted row through a link (`data.link` is `{ from, to, linkColumn }`)
+- `ID_TABLE_MISMATCH_ERROR` - A patch, replace or delete was given an id from a different table (`data.tableName` is the table named)
+- `EXTENSION_ERROR` - Dry runs only: an extension threw a `ConvexError`, kept in `data.data`. A real write throws the extension's own error.
 
 ---
 
 ## TypeScript
 
-This library provides full type inference:
-
-- `ctx.db.insert` makes columns with a `value` optional and blocks `managedByConfigOnly` columns
-- `ctx.db.patch` and `ctx.db.replace` block `frozen` and `managedByConfigOnly` columns, including in forwarded objects
+- `ctx.db.insert` blocks `protectFromCaller` columns and leaves them optional, since an extension writes them
+- `ctx.db.patch` and `ctx.db.replace` block protected and locked columns, including in forwarded objects and spreads
+- The escape hatches lift only the column rules their `skip` names
 - An id from another table is reported as the wrong id, as in Convex's own `ctx.db.patch`
-- Copy columns of a link are blocked in every write
-- All configs are type-checked against your schema
-- Index names are validated against your schema's indexes
+- Every config is checked against your schema: tables, columns, indexes and links
 
 ---
 

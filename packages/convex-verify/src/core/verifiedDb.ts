@@ -4,53 +4,61 @@
  *
  * The escape hatches write through `this.db`, the outermost `ctx.db`, so db
  * wrappers around convex-verify (convex-helpers Triggers) still see the write.
- * They pass a copy of the value, marked in a private WeakSet; the verified db
- * reads the mark. By default the mark lifts `managedByConfigOnly` and `frozen`
- * for that one write. With `{ skipAllRules: true }` it writes the value
- * straight through, with no rules, extensions or uniqueness checks. Nothing
- * else can add a mark. A wrapper that copies the value drops the mark, and
- * the write then goes through the rules instead of skipping them.
+ * They pass a copy of the value, marked in a private WeakMap with the rules it
+ * skips; the verified db reads the mark. `{ skip: [...] }` skips those rules
+ * for that one write. `{ skipAllRules: true }` writes the value straight
+ * through. Nothing else can add a mark. A wrapper that copies the value drops
+ * the mark, and the write then goes through every rule instead of skipping.
  */
 
-import type { DangerousWriteOptions } from './types';
+import type { RuleName } from './types';
 
-const dangerousValues = new WeakSet<object>();
-const skipAllRulesValues = new WeakSet<object>();
-const copyWriteValues = new WeakSet<object>();
+/** The rules a marked value skips: a set of names, or every rule. */
+export type SkipMark = ReadonlySet<RuleName> | 'all';
 
-const markedCopy = (value: unknown, marks: WeakSet<object>): Record<string, unknown> => {
+const marks = new WeakMap<object, SkipMark>();
+
+const RULE_NAMES: readonly RuleName[] = [
+	'protectFromCaller',
+	'lockAfterInsert',
+	'extensions',
+	'links',
+	'uniqueRow',
+	'uniqueColumn',
+];
+
+/** Reads `{ skip }` / `{ skipAllRules }`, refusing anything else, so a typo can't skip nothing silently. */
+export const parseSkip = (method: string, options: unknown, required: boolean): SkipMark => {
+	if (options === undefined && !required) return new Set();
+	const opts = options as { skip?: unknown; skipAllRules?: unknown } | undefined;
+	if (opts?.skipAllRules === true && opts.skip === undefined) return 'all';
+	if (Array.isArray(opts?.skip) && opts.skipAllRules === undefined) {
+		for (const name of opts.skip) {
+			if (!RULE_NAMES.includes(name)) {
+				throw new Error(`convex-verify: ${method}: "${name}" isn't a rule. Rules: ${RULE_NAMES.join(', ')}.`);
+			}
+		}
+		return new Set(opts.skip as RuleName[]);
+	}
+	throw new Error(
+		`convex-verify: ${method} needs { skip: [...] } with the rules to skip (${RULE_NAMES.join(', ')}), or { skipAllRules: true }.`,
+	);
+};
+
+const markedCopy = (value: unknown, mark: SkipMark): Record<string, unknown> => {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
 		throw new TypeError('convex-verify: the value to write must be an object.');
 	}
-	const marked = { ...(value as Record<string, unknown>) };
-	marks.add(marked);
-	return marked;
+	const copy = { ...(value as Record<string, unknown>) };
+	marks.set(copy, mark);
+	return copy;
 };
 
-export const isMarkedDangerous = (value: unknown): boolean =>
-	typeof value === 'object' && value !== null && dangerousValues.has(value);
+const NO_SKIP: SkipMark = new Set();
 
-export const isMarkedSkipAllRules = (value: unknown): boolean =>
-	typeof value === 'object' && value !== null && skipAllRulesValues.has(value);
-
-/**
- * A write a link makes to its `to` rows (synced copies, or a cleared link).
- * It goes through `ctx.db` so Triggers see it, and the verified db writes it
- * as it is: the row wasn't edited, so its rules don't run. Never exported to
- * users.
- */
-export const markedCopyWrite = (value: Record<string, unknown>) => markedCopy(value, copyWriteValues);
-
-export const isMarkedCopyWrite = (value: unknown): boolean =>
-	typeof value === 'object' && value !== null && copyWriteValues.has(value);
-
-const marked = (value: unknown, options: unknown) =>
-	markedCopy(
-		value,
-		(options as Partial<DangerousWriteOptions> | undefined)?.skipAllRules === true
-			? skipAllRulesValues
-			: dangerousValues,
-	);
+/** The rules a value written through the verified db skips: none unless an escape hatch marked it. */
+export const skipMarkOf = (value: unknown): SkipMark =>
+	(typeof value === 'object' && value !== null && marks.get(value)) || NO_SKIP;
 
 const examples = {
 	insert: 'ctx.db.insert("posts", value)',
@@ -97,25 +105,22 @@ const dbOf = (self: unknown, method: string): CtxWithDb['db'] => {
 };
 
 /**
- * Added to the ctx `wrapDb` returns. Each writes exactly what you pass,
- * through `ctx.db`. By default `managedByConfigOnly` and `frozen` are lifted
- * for that write, and extensions and uniqueness checks still run. With
- * `{ skipAllRules: true }`, convex-verify is skipped entirely.
+ * Added to the ctx `wrapDb` returns. Each writes what you pass through
+ * `ctx.db`, skipping the rules its options name: `{ skip: [...] }`, or
+ * `{ skipAllRules: true }` to skip convex-verify entirely. The options are
+ * required, so every escape hatch says what it skips.
  */
 export const escapeHatches = {
-	dangerouslyInsert(this: unknown, tableName: string, value: unknown, options?: unknown) {
-		return dbOf(this, 'dangerouslyInsert').insert(tableName, marked(value, options));
+	async dangerouslyInsert(this: unknown, tableName: string, value: unknown, options: unknown) {
+		const mark = parseSkip('ctx.dangerouslyInsert()', options, true);
+		return await dbOf(this, 'dangerouslyInsert').insert(tableName, markedCopy(value, mark));
 	},
-	dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown, options?: unknown) {
-		return dbOf(this, 'dangerouslyPatch').patch(tableName, id, marked(value, options));
+	async dangerouslyPatch(this: unknown, tableName: string, id: unknown, value: unknown, options: unknown) {
+		const mark = parseSkip('ctx.dangerouslyPatch()', options, true);
+		return await dbOf(this, 'dangerouslyPatch').patch(tableName, id, markedCopy(value, mark));
 	},
-	dangerouslyReplace(
-		this: unknown,
-		tableName: string,
-		id: unknown,
-		value: unknown,
-		options?: unknown,
-	) {
-		return dbOf(this, 'dangerouslyReplace').replace(tableName, id, marked(value, options));
+	async dangerouslyReplace(this: unknown, tableName: string, id: unknown, value: unknown, options: unknown) {
+		const mark = parseSkip('ctx.dangerouslyReplace()', options, true);
+		return await dbOf(this, 'dangerouslyReplace').replace(tableName, id, markedCopy(value, mark));
 	},
 };

@@ -253,7 +253,7 @@ describe("extensions can transform data", () => {
 					slug: " Hello-World ",
 					authorId: "author1",
 				}),
-			).rejects.toThrow(/existing row|already exists/);
+			).rejects.toThrow(/already has a row/);
 		});
 	});
 });
