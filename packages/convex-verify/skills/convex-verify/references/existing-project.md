@@ -52,7 +52,7 @@ Then change every file's `mutation` / `internalMutation` import from `./_generat
 
 A patch, replace or delete also checks that the id belongs to the named table.
 
-Without convex-helpers, call `const verified = wrapDb(ctx)` at the top of each mutation handler and write through `verified.db` instead.
+Without convex-helpers, keep Convex's `mutation` from `./_generated/server`, and call `const verified = wrapDb(ctx)` at the top of each handler, then write through `verified.db`. The `rg` check and the ESLint rule below assume `./functions`, so skip them in that setup, and check instead that every mutation handler calls `wrapDb`. There's no unwrapped `db` on a verified ctx: a write that must skip the rules uses `{ skipAllRules: true }`.
 
 Run the typecheck and the tests. Nothing should behave differently yet.
 

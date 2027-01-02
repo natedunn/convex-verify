@@ -123,7 +123,24 @@ export const updatePost = mutation({
 });
 ```
 
-Without convex-helpers, wrap the ctx at the top of each handler instead: `const verified = wrapDb(ctx)`, then write with `verified.db.insert(...)`.
+Without convex-helpers, wrap the ctx at the top of each handler instead. The handler's own ctx comes from Convex's `mutation`:
+
+```ts
+// convex/posts.ts
+import { v } from "convex/values";
+import { mutation } from "./_generated/server";
+import { wrapDb } from "./verify";
+
+export const createPost = mutation({
+	args: { title: v.string(), slug: v.string(), orgId: v.string() },
+	handler: async (rawCtx, args) => {
+		const ctx = wrapDb(rawCtx);
+		return await ctx.db.insert("posts", args);
+	},
+});
+```
+
+Every mutation file then imports from `./_generated/server`, so the [ESLint](#eslint) rule that keeps mutations on the verified ctx doesn't fit this setup.
 
 ---
 
@@ -143,6 +160,14 @@ What `wrapDb(ctx)` returns, and so what a handler gets from a mutation in `./fun
 - **Helper functions** take `MutationCtx` from `./functions`. A helper typed with Convex's own `MutationCtx` still accepts the verified ctx, but inside it TypeScript checks writes as Convex's; the rules still run.
 - **Writes on one `ctx` run one at a time,** in the order you call them, even inside a `Promise.all`. Each write checks uniqueness before it writes, so two inserts of the same unique value started together could otherwise both pass the check. Reads aren't queued.
 - **A raw `mutation` from `./_generated/server` skips the rules,** like any unwrapped `ctx.db`. See [ESLint](#eslint) to keep mutations on the verified ctx.
+
+### Where the unwrapped ctx comes from
+
+`wrapDb` replaces `ctx.db`, and the verified ctx doesn't keep the original: there's no `ctx.rawDb`. The unwrapped ctx is the one Convex gives you:
+
+- **`mutation` and `internalMutation` from `./_generated/server`.** `convex/functions.ts` wraps them, and is the one file the [ESLint](#eslint) rule lets import them.
+- **convex-test's `t.run`.** Call `wrapDb(ctx)` to test through the rules, and use `ctx.db` to set up rows the rules would refuse.
+- **Inside a verified handler there isn't one.** To write without the rules, use an [escape hatch](#escape-hatches) with `{ skipAllRules: true }`: it writes through `ctx.db`, so Triggers still fire, and it shows up in review. Code that should skip convex-verify altogether, such as a migration, gets Convex's own mutation instead: see [Which `ctx.db` a migration writes through](#which-ctxdb-a-migration-writes-through).
 
 ### With Triggers
 
