@@ -110,6 +110,9 @@ Don't fix any of these with a cast.
 - [ ] **A plain `value` applied to inserts and replaces only.** If the new extension fills a default on every operation, it now overwrites patches too: check `input.operation`.
 - [ ] **A wrong index shape in `uniqueColumn` / `uniqueRow` throws when `verifyConfig` runs,** not on the first write. Untyped configs that loaded before may now fail at module load.
 - [ ] **A link that was `"allow"`** now refuses deletes if you kept it. Make every delete path clean up first.
+- [ ] **A replace of a row that doesn't exist** throws a `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR` (`data.tableName`, `data.id`), not a plain `Error` whose message said "there is no document". Update code or tests that matched the message.
+- [ ] **A required protected column no extension wrote** is refused with `COLUMN_RULE_ERROR` (`rule: "protectFromCaller"`) before the write, instead of Convex's missing-field error. Update code or tests that matched Convex's message.
+- [ ] **An extension that reads the stored row** with `input.ctx.db.get(input.tableName, input.patchId)` can use `await input.getStoredDocument()` instead: one read shared by every extension, free on a replace. The row is frozen: spread it, don't assign to it.
 
 ## 6. Verify
 

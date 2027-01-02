@@ -888,6 +888,8 @@ Behaviour changes to check:
 - **A protected column on a replace** is removed unless an extension writes it. A 2.x `managedByConfigOnly` column was rewritten from its `value`.
 - **A wrong index shape in `uniqueColumn` or `uniqueRow` throws when `verifyConfig` runs,** not on the first write.
 - **Uniqueness errors always carry the conflict:** `tableName`, `index`, `column` or `columns`, and `existingId` are no longer optional.
+- **A replace of a row that doesn't exist** throws a `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR`, not a plain `Error`.
+- **A required protected column no extension wrote** is a `COLUMN_RULE_ERROR` before the write, instead of Convex's missing-field error.
 
 ---
 
