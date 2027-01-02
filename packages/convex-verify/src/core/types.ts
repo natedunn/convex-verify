@@ -352,7 +352,9 @@ export type ValidateVerifyConfig<
 						: K extends 'extensions'
 							? readonly ExtensionFor<S>[]
 							: K extends 'links'
-								? unknown // checked by LinksParam
+								? [VC[K]] extends [undefined]
+									? never // like the other keys: leave it out rather than pass undefined
+									: unknown // checked by LinksParam
 								: [RemovedConfigKey<K>] extends [never]
 									? never
 									: RemovedConfigKey<K>;
@@ -418,6 +420,13 @@ type WriteOperation = 'insert' | 'patch' | 'replace';
  * - patch: protected and locked columns are blocked; everything is optional.
  * - replace: like insert, and locked columns are blocked and optional too (a
  *   replace keeps their stored value).
+ * - with `extensions` skipped, no extension writes the protected columns, so
+ *   they keep the schema's optionality (when `protectFromCaller` is skipped too;
+ *   otherwise they stay blocked).
+ *
+ * On a union table a blocked column is blocked in every member, not only the
+ * ones that have it, so a forwarded object can't carry it in through another
+ * member.
  */
 export type WriteInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
@@ -431,11 +440,10 @@ export type WriteInput<
 			? WriteInputFor<
 					Doc,
 					Op,
-					ActiveProtected<VC, TN, Skip> & keyof Doc,
-					Exclude<ActiveLocked<VC, TN, Op, Skip>, ActiveProtected<VC, TN, Skip>> & keyof Doc,
-					Op extends 'replace'
-						? (ProtectedKeysForTable<VC, TN> | LockedKeysForTable<VC, TN>) & keyof Doc
-						: ProtectedKeysForTable<VC, TN> & keyof Doc
+					ActiveProtected<VC, TN, Skip>,
+					Exclude<ActiveLocked<VC, TN, Op, Skip>, ActiveProtected<VC, TN, Skip>>,
+					| ('extensions' extends Skip ? never : ProtectedKeysForTable<VC, TN>)
+					| (Op extends 'replace' ? LockedKeysForTable<VC, TN> : never)
 				>
 			: never
 		: never;
@@ -450,7 +458,8 @@ type ActiveLocked<VC, TN, Op, Skip> = Op extends 'insert'
 		? never
 		: LockedKeysForTable<VC, TN>;
 
-type WriteInputFor<Doc, Op, Protected extends keyof Doc, Locked extends keyof Doc, Optional extends keyof Doc> =
+/** Protected and Locked may name columns of other members of a union table: they're blocked here too. */
+type WriteInputFor<Doc, Op, Protected extends PropertyKey, Locked extends PropertyKey, Optional extends PropertyKey> =
 	Prettify<
 		(Op extends 'patch'
 			? Partial<Omit<Doc, Protected | Locked>>
@@ -779,7 +788,7 @@ export type VerifyRegistry<S extends SchemaDefinition<GenericSchema, boolean>, V
 			? { uniqueColumn: UniqueCheckFn<S, UniqueColumnErrorData> }
 			: {}) &
 		(HasKey<VC, 'uniqueRow'> extends true ? { uniqueRow: UniqueCheckFn<S, UniqueRowErrorData> } : {}) &
-		(HasKey<VC, 'links'> extends true
+		(VC extends { links: readonly unknown[] }
 			? {
 					/**
 					 * Lists rows whose link column points at a row that doesn't exist,

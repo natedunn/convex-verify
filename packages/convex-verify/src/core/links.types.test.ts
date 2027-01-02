@@ -1,6 +1,8 @@
 // Every @ts-expect-error here was removed once to read its error: the comment
 // above each one is what TypeScript says.
+import { defineSchema, defineTable } from 'convex/server';
 import type { DataModelFromSchemaDefinition, GenericMutationCtx } from 'convex/server';
+import { v } from 'convex/values';
 import type { GenericId } from 'convex/values';
 import { describe, expect, it } from 'vitest';
 
@@ -95,7 +97,51 @@ async function assertWriteTypes(raw: GenericMutationCtx<DataModel>, postId: Gene
 	void verifyConfig(schema, {}).verify.findBrokenLinks;
 }
 
+// A union table: a column can link when it's a v.id of `from` in every member
+// that has it. Only used for types.
+const unionSchema = defineSchema({
+	users: defineTable({ name: v.string() }),
+	events: defineTable(
+		v.union(
+			v.object({ kind: v.literal('click'), userId: v.id('users'), ownerId: v.id('users'), extra: v.any() }),
+			v.object({ kind: v.literal('view'), page: v.string(), ownerId: v.string(), extra: v.any() }),
+		),
+	)
+		.index('by_userId', ['userId'])
+		.index('by_ownerId', ['ownerId'])
+		.index('by_extra', ['extra']),
+});
+
+function assertUnionAndAnyColumns() {
+	// userId is only in the click member, and an id there.
+	verifyConfig(unionSchema, { links: [{ from: 'users', to: 'events', linkColumn: 'userId' }] });
+
+	verifyConfig(unionSchema, {
+		// '"ownerId" isn't a v.id("users") column on "events". Columns that can link to users: userId'
+		// @ts-expect-error
+		links: [{ from: 'users', to: 'events', linkColumn: 'ownerId' }],
+	});
+
+	verifyConfig(unionSchema, {
+		// '"extra" isn't a v.id("users") column on "events". Columns that can link to users: userId'
+		// @ts-expect-error
+		links: [{ from: 'users', to: 'events', linkColumn: 'extra' }],
+	});
+}
+
+function assertLinksUndefined() {
+	const none = verifyConfig(schema, {
+		// Type 'undefined' is not assignable to type 'never': leave the key out, like uniqueColumn
+		// @ts-expect-error
+		links: undefined,
+	});
+	// @ts-expect-error Property 'findBrokenLinks' does not exist: there are no links
+	void none.verify.findBrokenLinks;
+}
+
 void assertGoodConfigs;
+void assertUnionAndAnyColumns;
+void assertLinksUndefined;
 void assertBadConfigs;
 void assertWriteTypes;
 

@@ -235,6 +235,27 @@ function assertEscapeHatchTypes(
 	// @ts-expect-error the options say which rules are skipped
 	void verified.dangerouslyPatch('posts', postId, { orgId: 'o2' });
 
+	// With extensions skipped too, nothing writes a protected column, so a
+	// required one must be passed. (slug is required and only protected.)
+	const slugProtected = verifyConfig(schema, { protectFromCaller: { posts: ['slug'] } });
+	const own = slugProtected.wrapDb(ctx);
+	const bothSkipped = { skip: ['protectFromCaller', 'extensions'] } as const;
+	void own.dangerouslyInsert('posts', { title: 'x', slug: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void own.dangerouslyInsert('posts', { title: 'x', authorId: 'a' }, bothSkipped);
+	void own.dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void own.dangerouslyReplace('posts', postId, { title: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void slugProtected.verify.dryRunInsert(ctx, 'posts', { title: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void slugProtected.verify.dryRunReplace(ctx, 'posts', postId, { title: 'x', authorId: 'a' }, bothSkipped);
+	// Only protectFromCaller skipped: an extension may still write it.
+	void own.dangerouslyInsert('posts', { title: 'x', authorId: 'a' }, { skip: ['protectFromCaller'] });
+	// Only extensions skipped: slug stays blocked (and the runtime says no extension wrote it).
+	// @ts-expect-error Type 'string' is not assignable to type 'ProtectedColumnBlocked'
+	void own.dangerouslyInsert('posts', { title: 'x', slug: 'x', authorId: 'a' }, { skip: ['extensions'] });
+
 	// With { skipAllRules: true } they take Convex's own input: no column is
 	// blocked, and no extension runs, so every required column must be passed.
 	const skipAllRules = { skipAllRules: true } as const;
@@ -328,6 +349,25 @@ function assertValueShapesAndUnionTables(
 	void db.insert('events', { kind: 'view', x: 1 });
 	// @ts-expect-error createdBy is protected in every member
 	void db.insert('events', { kind: 'click', x: 1, createdBy: 'me' });
+
+	// A blocked column is blocked in every member, not only the ones that have
+	// it: a forwarded object can't carry it in through another member.
+	const rules = verifyConfig(schema, {
+		protectFromCaller: { events: ['x'] },
+		lockAfterInsert: { events: ['page'] },
+	});
+	const eventsDb = rules.wrapDb(ctx).db;
+	const view = { kind: 'view' as const, page: '/', x: 123 };
+	// @ts-expect-error Types of property 'x' are incompatible: 'number' is not assignable to 'ProtectedColumnBlocked'
+	void eventsDb.insert('events', view);
+	const viewPatch = { kind: 'view' as const, x: 2 };
+	// @ts-expect-error Type 'number' is not assignable to type 'ProtectedColumnBlocked'
+	void eventsDb.patch('events', eventId, viewPatch);
+	const click = { kind: 'click' as const, page: '/' };
+	// @ts-expect-error Type 'string' is not assignable to type 'LockedColumnBlocked': page is locked in the click member too
+	void eventsDb.replace('events', eventId, click);
+	void eventsDb.insert('events', { kind: 'view', page: '/' });
+	void eventsDb.replace('events', eventId, { kind: 'click' });
 
 	const empty = verifyConfig(schema, {});
 	void empty.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });

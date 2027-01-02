@@ -20,7 +20,14 @@ type Tables<DM extends GenericDataModel> = TableNamesInDataModel<DM> & string;
 type Row<DM extends GenericDataModel, T extends Tables<DM>> = WithoutSystemFields<
 	DocumentByName<DM, T>
 >;
-type Cols<DM extends GenericDataModel, T extends Tables<DM>> = keyof Row<DM, T> & string;
+/** Every column of every member of a union table (distributive, like `ColumnName` in types.ts). */
+type Cols<DM extends GenericDataModel, T extends Tables<DM>> =
+	Row<DM, T> extends infer R ? (R extends unknown ? keyof R & string : never) : never;
+/** The type of column K: a union over the members of a union table that have it. */
+type ColValue<DM extends GenericDataModel, T extends Tables<DM>, K> =
+	Row<DM, T> extends infer R ? (R extends unknown ? (K extends keyof R ? R[K] : never) : never) : never;
+/** `true` for `any` (a `v.any()` column), which would pass every other check. */
+type IsAny<V> = 0 extends 1 & V ? true : false;
 
 /**
  * A config mistake: TypeScript shows the message in the error. An object type
@@ -28,16 +35,22 @@ type Cols<DM extends GenericDataModel, T extends Tables<DM>> = keyof Row<DM, T> 
  */
 export type ConfigError<Message extends string> = { readonly 'convex-verify': Message };
 
-/** `true` when V is exactly an id of table F, optional or nullable. Arrays of ids are not. */
-type IsIdOf<V, F extends string> = [NonNullable<V>] extends [GenericId<F>]
-	? [GenericId<F>] extends [NonNullable<V>]
-		? true
-		: false
-	: false;
+/**
+ * `true` when V is exactly an id of table F, optional or nullable. Arrays of
+ * ids are not, nor is `v.any()`. On a union table V is the column's type in
+ * every member that has it, so each of them must hold an id of F.
+ */
+type IsIdOf<V, F extends string> = IsAny<V> extends true
+	? false
+	: [NonNullable<V>] extends [GenericId<F>]
+		? [GenericId<F>] extends [NonNullable<V>]
+			? true
+			: false
+		: false;
 
 /** Columns of `to` that can link to `from`: a `v.id(from)`, optional or not. */
 export type LinkColumns<DM extends GenericDataModel, F extends Tables<DM>, T extends Tables<DM>> = {
-	[K in Cols<DM, T>]-?: IsIdOf<Row<DM, T>[K], F> extends true ? K : never;
+	[K in Cols<DM, T>]-?: IsIdOf<ColValue<DM, T, K>, F> extends true ? K : never;
 }[Cols<DM, T>];
 
 /** Names of the `to` table's indexes whose first field is C. */
@@ -46,7 +59,11 @@ type IndexStartingWith<DM extends GenericDataModel, T extends Tables<DM>, C> = {
 }[keyof DM[T]["indexes"]];
 
 /** `true` when V is an array of ids of table F. */
-type IsIdArrayOf<V, F extends string> = [NonNullable<V>] extends [readonly GenericId<F>[]] ? true : false;
+type IsIdArrayOf<V, F extends string> = IsAny<V> extends true
+	? false
+	: [NonNullable<V>] extends [readonly GenericId<F>[]]
+		? true
+		: false;
 
 /**
  * What a link is matched against while TypeScript infers it. Deliberately
@@ -96,11 +113,13 @@ type CheckLink<DM extends GenericDataModel, E> = E extends {
  */
 type AnyIdColumns<DM extends GenericDataModel, T extends Tables<DM>, C> =
 	{
-		[K in Cols<DM, T>]-?: [NonNullable<Row<DM, T>[K]>] extends [GenericId<string>]
-			? [IndexStartingWith<DM, T, K>] extends [never]
-				? never
-				: K
-			: never;
+		[K in Cols<DM, T>]-?: IsAny<ColValue<DM, T, K>> extends true
+			? never
+			: [NonNullable<ColValue<DM, T, K>>] extends [GenericId<string>]
+				? [IndexStartingWith<DM, T, K>] extends [never]
+					? never
+					: K
+				: never;
 	}[Cols<DM, T>] extends infer R
 		? [R] extends [never]
 			? C
@@ -108,11 +127,11 @@ type AnyIdColumns<DM extends GenericDataModel, T extends Tables<DM>, C> =
 		: never;
 
 type CheckLinkColumn<DM extends GenericDataModel, F extends Tables<DM>, T extends Tables<DM>, C extends string> =
-	IsIdOf<Row<DM, T>[C & Cols<DM, T>], F> extends true
+	IsIdOf<ColValue<DM, T, C>, F> extends true
 		? [IndexStartingWith<DM, T, C>] extends [never]
 			? ConfigError<`"${C}" needs an index on "${T}" that starts with it, e.g. .index("by_${C}", ["${C}"])`>
 			: C
-		: [C extends Cols<DM, T> ? IsIdArrayOf<Row<DM, T>[C], F> : false] extends [true]
+		: [C extends Cols<DM, T> ? IsIdArrayOf<ColValue<DM, T, C>, F> : false] extends [true]
 			? ConfigError<`"${C}" is an array of ids. Convex can't index into arrays, so links can't use it. Use a join table with one id per row instead.`>
 			: ConfigError<`"${C}" isn't a v.id("${F}") column on "${T}". Columns that can link to ${F}: ${[LinkColumns<DM, F, T>] extends [never] ? "none" : LinkColumns<DM, F, T>}`>;
 
