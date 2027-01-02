@@ -1,101 +1,68 @@
-// =============================================================================
-// Core
-// =============================================================================
+export { verifyConfig } from './core/verifyConfig';
+export { createExtension } from './core/plugin';
 
-export { verifyConfig } from './core';
-import {
-	createExtension as createExtensionImpl,
-	isExtension as isExtensionImpl,
-	runExtensions as runExtensionsImpl,
-} from './core';
-
-export const createExtension = createExtensionImpl;
-export const isExtension = isExtensionImpl;
-export const runExtensions = runExtensionsImpl;
 export type {
+	Extension,
+	ExtensionFn,
 	ExtensionContext,
 	ExtensionInput,
 	ExtensionInputForSchema,
-	Extension,
-	ExtensionRecord,
-	SchemaExtension,
-} from './core';
+} from './core/plugin';
+
 export type {
-	// Utility types
-	Prettify,
-	MakeOptional,
-	// Data model helpers
-	DataModelForSchema,
-	MutationCtxForSchema,
-	// Uniqueness error data
-	UniqueColumnConflict,
-	UniqueRowConflict,
-	UniqueColumnErrorData,
-	UniqueRowErrorData,
-	// Uniqueness audit
 	FindViolationsFn,
 	FindViolationsOptions,
 	FindViolationsResult,
 	UniqueViolation,
-	// Links
-	BrokenLink,
-	StaleCopy,
-	LinkErrorCode,
-	LinkErrorData,
-	CopyKeysForTable,
-	LinkedTables,
-	// Config data types
-	ColumnValueCtx,
-	ColumnValue,
-	ColumnRule,
-	ColumnsConfigData,
-	// VerifyConfig types
+} from './core/findViolations';
+
+export type { LinkErrorCode, LinkErrorData } from './core/links';
+export type { BrokenLink, FindBrokenLinksFn } from './core/linkAudits';
+
+export type {
+	// Rules and errors
+	RuleName,
+	VerifyErrorData,
+	ColumnRuleErrorData,
+	UniqueColumnConflict,
+	UniqueRowConflict,
+	UniqueColumnErrorData,
+	UniqueRowErrorData,
+	IdTableMismatchErrorData,
+	DocumentNotFoundErrorData,
+	ExtensionErrorData,
+	// Checks without a write
+	CheckResult,
+	DryRunResult,
+	DryRunCtx,
+	DryRunOptions,
+	ReaderCtx,
+	UniqueCheckFn,
+	DryRunFns,
+	VerifyRegistry,
+	// Config
 	VerifyConfigInput,
-	// Type extraction helpers
-	HasKey,
-	ColumnRulesForTable,
-	ValueKeysForTable,
-	ManagedKeysForTable,
-	FrozenKeysForTable,
+	ColumnListConfig,
+	UniqueRowConfigOptions,
+	UniqueRowConfigEntry,
+	UniqueRowConfigData,
+	UniqueColumnConfigEntry,
+	UniqueColumnConfigData,
+	ExtensionCtx,
+	// Writes
 	InsertInput,
 	PatchInput,
-	DangerousInsertInput,
-	DangerousPatchInput,
 	ReplaceInput,
-	DangerousReplaceInput,
+	ProtectedKeysForTable,
+	LockedKeysForTable,
+	ProtectedColumnBlocked,
+	LockedColumnBlocked,
 	VerifiedCtx,
 	VerifiedDatabaseWriter,
 	VerifiedEscapeHatches,
 	DangerousWriteOptions,
-	ManagedColumnBlocked,
-	FrozenColumnBlocked,
-	CopyColumnBlocked,
+	SkipRulesOption,
+	SkipAllRulesOption,
 	TriggersLike,
-	// Direct verify types
-	VerifyInsertInput,
-	VerifyPatchInput,
-	ColumnsVerifyFn,
-	ExtensionStyleVerifyFn,
-	BuiltinConfigKey,
-	VerifyRegistry,
-	ConfigRegistry,
-} from './core';
-export type {
-	UniqueRowConfigData,
-	UniqueRowConfigEntry,
-	UniqueRowConfigOptions,
-	UniqueColumnConfigData,
-	UniqueColumnConfigEntry,
-	SystemIndexName,
-	UserIndexName,
-	SingleFieldIndexName,
-	MultiFieldIndexName,
-} from './core';
-
-// =============================================================================
-// Utils
-// =============================================================================
-
-export { getTableIndexes, constructColumnData, constructIndexData } from './utils';
-export { normalizeIndexConfigEntry } from './utils';
-export type { NormalizedIndexConfig, IndexConfigEntry } from './utils';
+	DataModelForSchema,
+} from './core/types';

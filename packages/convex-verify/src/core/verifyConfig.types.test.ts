@@ -1,233 +1,48 @@
 import { describe, expect, it } from 'vitest';
-import type { GenericDatabaseReader } from 'convex/server';
+import type { GenericQueryCtx } from 'convex/server';
 import { GenericId } from 'convex/values';
 
 import schema from '../__tests__/schema';
-import { ColumnValueCtx, DataModelForSchema, MutationCtxForSchema } from './types';
+import { DataModelForSchema, MutationCtxForSchema } from './types';
 import { createExtension } from './plugin';
 import { verifyConfig } from './verifyConfig';
 
-// A value function written on its own, as the README shows it.
-async function signedInUserId(ctx: ColumnValueCtx) {
-	const identity = await ctx.auth.getUserIdentity();
-	return identity?.subject ?? 'system';
-}
+type QueryCtx = GenericQueryCtx<DataModelForSchema<typeof schema>>;
 
-// And one that reads the database with the app's own types.
-async function postCount(ctx: ColumnValueCtx<DataModelForSchema<typeof schema>>) {
-	return (await ctx.db.query('posts').collect()).length;
-}
+const setUpdatedAt = createExtension(schema, ({ tableName, data }) =>
+	tableName === 'posts' ? { ...(data as object), updatedAt: Date.now() } : data,
+);
 
-function assertInlineVerifyConfigTypes(
-	ctx: MutationCtxForSchema<typeof schema>,
-	postId: GenericId<'posts'>,
-) {
-	const full = verifyConfig(schema, {
-		columns: {
-			posts: {
-				status: { value: 'draft' },
-				views: { value: 0 },
-				orgId: { frozen: true },
-				authorId: {
-					value: async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? 'system',
-					managedByConfigOnly: true,
-					frozen: true,
-				},
-				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-			},
-		},
-		uniqueRow: {
-			posts: ['by_author_slug'],
-		},
-		uniqueColumn: {
-			users: ['by_email'],
-		},
+function assertConfigTypes() {
+	void verifyConfig(schema, {
+		protectFromCaller: { posts: ['updatedAt', 'authorId'] },
+		lockAfterInsert: { posts: ['orgId', 'authorId'] },
+		uniqueRow: { posts: ['by_author_slug'] },
+		uniqueColumn: { users: ['by_email'] },
+		extensions: [setUpdatedAt],
 	});
 
-	// Columns with a value are optional; managed columns are left out.
-	void full.wrapDb(ctx).db.insert('posts', {
-		title: 'hello',
-		slug: 'hello',
-	});
-
-	// @ts-expect-error managedByConfigOnly columns can't be passed to insert (the call fails: the verified overload rejects it)
-	void full.wrapDb(ctx).db.insert('posts', {
-		title: 'hello',
-		slug: 'hello',
-		authorId: 'author-1',
-	});
-
-	// @ts-expect-error frozen columns can't be passed to patch (the call fails: the verified overload rejects it)
-	void full.wrapDb(ctx).db.patch('posts', postId, {
-		orgId: 'org-2',
-	});
-
-	// @ts-expect-error managedByConfigOnly columns can't be passed to patch (the call fails: the verified overload rejects it)
-	void full.wrapDb(ctx).db.patch('posts', postId, {
-		updatedAt: 1,
-	});
-
-	void full.wrapDb(ctx).db.patch('posts', postId, { title: 'renamed', status: 'published' });
-
-	// The escape hatches take every column.
-	void full.wrapDb(ctx).dangerouslyInsert('posts', {
-		title: 'hello',
-		slug: 'hello',
-		authorId: 'imported',
-		updatedAt: 1,
-	});
-
-	void full.wrapDb(ctx).dangerouslyPatch('posts', postId, {
-		orgId: 'org-2',
-		authorId: 'fixed',
-		updatedAt: 1,
-	});
-
-	void full.verify.columns({
-		ctx,
-		tableName: 'posts',
-		operation: 'insert',
-		schema,
-		data: {
-			title: 'hello',
-			slug: 'hello',
-		},
-	});
-
-	void full.verify.columns('posts', {
-		title: 'hello',
-		slug: 'hello',
-	});
-
-	void full.verify.columns({
-		ctx,
-		tableName: 'posts',
-		operation: 'patch',
-		patchId: postId,
-		schema,
-		data: {
-			// @ts-expect-error frozen columns can't be passed to patch
-			orgId: 'org-2',
-		},
-	});
-
-	void full.verify.uniqueRow({
-		ctx,
-		tableName: 'posts',
-		operation: 'insert',
-		schema,
-		data: {
-			title: 'hello',
-			slug: 'hello',
-			authorId: 'author-1',
-		},
-	});
-
-	void full.verify.uniqueRow(ctx, 'posts', {
-		title: 'hello',
-		slug: 'hello',
-		authorId: 'author-1',
-	});
-
-	void full.verify.uniqueRow({
-		ctx,
-		tableName: 'posts',
-		operation: 'patch',
-		patchId: postId,
-		schema,
-		data: {
-			slug: 'updated',
-		},
-	});
-
-	void full.verify.uniqueRow(ctx, 'posts', postId, {
-		slug: 'updated',
-	});
-
-	void full.verify.uniqueColumn(ctx, 'users', {
-		email: 'alice@example.com',
-	});
-
-	void full.verify.uniqueColumn(ctx, 'users', 'user-id' as GenericId<'users'>, {
-		username: 'alice',
-	});
-
-	void full.verify.uniqueRow(ctx, 'posts', {
-		slug: 'hello',
-	});
-
-	void full.config.uniqueRow.posts;
-
-	// @ts-expect-error config entries are passive data only
-	void full.config.uniqueRow.verify;
+	// @ts-expect-error columns was removed in 3.0
+	void verifyConfig(schema, { columns: { posts: { status: { value: 'draft' } } } });
 
 	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				authorId: { value: signedInUserId, managedByConfigOnly: true },
-				views: { value: postCount },
-			},
-		},
+		// @ts-expect-error invalid table name
+		protectFromCaller: { nope: ['x'] },
 	});
-
 	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				// @ts-expect-error a value function's return type must match the column's type
-				authorId: { value: postCount },
-			},
-		},
+		// @ts-expect-error invalid column
+		lockAfterInsert: { posts: ['nope'] },
 	});
-
 	void verifyConfig(schema, {
-		columns: {
-			// @ts-expect-error invalid table name
-			nope: { status: { value: 'draft' } },
-		},
+		// @ts-expect-error system fields can't be listed: Convex writes them
+		protectFromCaller: { posts: ['_creationTime'] },
 	});
-
 	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				// @ts-expect-error invalid column
-				nope: { value: 'draft' },
-			},
-		},
+		// @ts-expect-error a column list is an array of names, not an object of rules
+		lockAfterInsert: { posts: { orgId: true } },
 	});
-
-	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				// @ts-expect-error a value must match the column's type
-				views: { value: 'zero' },
-			},
-		},
-	});
-
-	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				// @ts-expect-error a value function must return the column's type
-				views: { value: () => 'zero' },
-			},
-		},
-	});
-
-	void verifyConfig(schema, {
-		columns: {
-			posts: {
-				// @ts-expect-error managedByConfigOnly needs a value
-				updatedAt: { managedByConfigOnly: true },
-			},
-		},
-	});
-
-	void full.verify.columns('posts', {
-		title: 'hello',
-		slug: 'hello',
-		// @ts-expect-error invalid insert field for posts
-		email: 'alice@example.com',
-	});
+	// Union tables take any member's column.
+	void verifyConfig(schema, { protectFromCaller: { events: ['createdBy', 'page'] } });
 
 	void verifyConfig(schema, {
 		uniqueRow: {
@@ -237,7 +52,6 @@ function assertInlineVerifyConfigTypes(
 			],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueColumn: {
 			users: [
@@ -246,51 +60,12 @@ function assertInlineVerifyConfigTypes(
 			],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueColumn: {
 			// @ts-expect-error invalid table on uniqueColumn
 			blah: ['fake'],
 		},
 	});
-
-	void full.verify.uniqueRow({
-		ctx,
-		tableName: 'posts',
-		operation: 'patch',
-		patchId: postId,
-		schema,
-		data: {
-			// @ts-expect-error wrong patch field for posts
-			email: 'alice@example.com',
-		},
-	});
-
-	void full.verify.uniqueRow(ctx, 'posts', {
-		// @ts-expect-error wrong insert field for posts
-		email: 'alice@example.com',
-	});
-
-	const uniquenessOnly = verifyConfig(schema, {
-		uniqueRow: {
-			posts: ['by_author_slug'],
-		},
-	});
-
-	void uniquenessOnly.verify.uniqueRow({
-		ctx,
-		tableName: 'posts',
-		operation: 'insert',
-		schema,
-		data: {
-			title: 'hello',
-			slug: 'hello',
-			authorId: 'author-1',
-		},
-	});
-
-	// @ts-expect-error columns was not configured
-	void uniquenessOnly.verify.columns;
 
 	// Convex's built-in system indexes cannot back a uniqueness rule.
 	void verifyConfig(schema, {
@@ -299,7 +74,6 @@ function assertInlineVerifyConfigTypes(
 			users: ['by_creation_time'],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueRow: {
 			// @ts-expect-error by_id is a system index
@@ -307,7 +81,7 @@ function assertInlineVerifyConfigTypes(
 		},
 	});
 
-	// A row is the same document only when it is the patched one, so there is no
+	// A row is the same document only when it is the written one, so there is no
 	// identifiers option, and uniqueColumn entries are plain index names.
 	void verifyConfig(schema, {
 		uniqueColumn: {
@@ -315,14 +89,12 @@ function assertInlineVerifyConfigTypes(
 			users: [{ index: 'by_email' }],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueRow: {
 			// @ts-expect-error identifiers was removed
 			posts: [{ index: 'by_author_slug', identifiers: ['authorId'] }],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueRow: {
 			posts: ['by_author_slug', { index: 'by_author_slug', queryExistingWithNullish: true }],
@@ -336,71 +108,16 @@ function assertInlineVerifyConfigTypes(
 			teams: ['by_org_name'],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueRow: {
 			// @ts-expect-error by_email has one field: use uniqueColumn
 			users: ['by_email'],
 		},
 	});
-
 	void verifyConfig(schema, {
 		uniqueColumn: { users: ['by_profile_handle'] },
 		uniqueRow: { teams: ['by_org_code'] },
 	});
-
-	// @ts-expect-error columns was not configured
-	void uniquenessOnly.config.columns;
-}
-
-void assertInlineVerifyConfigTypes;
-
-function assertValueShapesAndUnionTables(
-	ctx: MutationCtxForSchema<typeof schema>,
-	eventId: GenericId<'events'>,
-) {
-	// Object, record, array and v.any() values keep the config's types: the
-	// columns with a value become optional on insert.
-	const shapes = verifyConfig(schema, {
-		columns: {
-			settings: {
-				meta: { value: { role: 'member', level: 1 } },
-				limits: { value: { seats: 5 } },
-				labels: { value: ['new'] },
-				extra: { value: { anything: [1, 'two'] } },
-			},
-			events: {
-				createdBy: { value: 'system', managedByConfigOnly: true, frozen: true },
-			},
-		},
-	});
-	void shapes.wrapDb(ctx).db.insert('settings', { title: 'Settings' });
-
-	// Union tables keep each member's columns, with and without rules.
-	void shapes.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });
-	void shapes.wrapDb(ctx).db.insert('events', { kind: 'view', page: '/home' });
-	void shapes.wrapDb(ctx).db.patch('events', eventId, { x: 2 });
-	// @ts-expect-error a member's columns don't mix with another's
-	void shapes.wrapDb(ctx).db.insert('events', { kind: 'view', x: 1 });
-	// @ts-expect-error createdBy is managed in every member
-	void shapes.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1, createdBy: 'me' });
-
-	const empty = verifyConfig(schema, {});
-	void empty.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });
-	void empty.wrapDb(ctx).db.patch('events', eventId, { page: '/about' });
-
-	verifyConfig(schema, {
-		// @ts-expect-error a nested value of the wrong type
-		columns: { settings: { meta: { value: { role: 1, level: 1 } } } },
-	});
-	verifyConfig(schema, {
-		// @ts-expect-error an unknown rule key
-		columns: { settings: { title: { value: 'x', locked: true } } },
-	});
-
-	// verify.columns doesn't need schema or the patched id.
-	void shapes.verify.columns({ ctx, tableName: 'settings', operation: 'insert', data: { title: 't' } });
-	void shapes.verify.columns({ ctx, tableName: 'settings', operation: 'patch', data: { title: 't' } });
 
 	const bareFunction = (input: { data: unknown }) => input.data;
 	// @ts-expect-error extensions are made with createExtension
@@ -410,104 +127,256 @@ function assertValueShapesAndUnionTables(
 	void verifyConfig(schema, {
 		extensions: [createExtension(schema, (input) => input.data), createExtension((input) => input.data)],
 	});
+
+	// getStoredDocument: the stored row, typed by table, on patch and replace only.
+	createExtension(schema, async (input) => {
+		if (input.tableName === 'posts' && input.operation === 'patch') {
+			const stored = await input.getStoredDocument();
+			const title: string = stored.title;
+			void title;
+			// @ts-expect-error the stored row has the table's columns only
+			void stored.email;
+			// @ts-expect-error the stored row is read-only: spread it instead
+			stored.title = 'x';
+		}
+		if (input.operation === 'insert') {
+			// @ts-expect-error an insert has no stored row
+			await input.getStoredDocument();
+		}
+		return input.data;
+	});
+
+	// An extension's db can only read: it changes the row being written, nothing else.
+	createExtension(schema, async ({ ctx, data }) => {
+		await ctx.db.query('posts').first();
+		// @ts-expect-error an extension's ctx.db has no insert
+		await ctx.db.insert('posts', { title: 'x', slug: 'x', authorId: 'a' });
+		return data;
+	});
 }
 
-void assertValueShapesAndUnionTables;
+void assertConfigTypes;
 
-function assertForwardedObjectsAreChecked(
+// posts: updatedAt is written by an extension, orgId is set once, authorId is both.
+const blog = verifyConfig(schema, {
+	protectFromCaller: { posts: ['updatedAt', 'authorId'] },
+	lockAfterInsert: { posts: ['orgId', 'authorId'] },
+	uniqueRow: { posts: ['by_author_slug'] },
+	uniqueColumn: { users: ['by_email'] },
+	extensions: [setUpdatedAt],
+});
+
+function assertWriteTypes(
+	ctx: MutationCtxForSchema<typeof schema>,
+	postId: GenericId<'posts'>,
+	userId: GenericId<'users'>,
+	args: { title: string; slug: string; authorId: string; orgId: string; updatedAt: number },
+) {
+	const { db } = blog.wrapDb(ctx);
+
+	// Protected columns may be left out of insert: an extension writes them.
+	void db.insert('posts', { title: 'x', slug: 'x', orgId: 'o' });
+	// A locked column that isn't protected is set on insert.
+	void db.insert('posts', { title: 'x', slug: 'x', orgId: 'o', status: 'draft' });
+	// @ts-expect-error updatedAt is in protectFromCaller
+	void db.insert('posts', { title: 'x', slug: 'x', updatedAt: 1 });
+	// @ts-expect-error authorId is in protectFromCaller
+	void db.insert('posts', { title: 'x', slug: 'x', authorId: 'a' });
+
+	void db.patch('posts', postId, { title: 'renamed', status: 'published' });
+	// @ts-expect-error orgId is in lockAfterInsert
+	void db.patch('posts', postId, { orgId: 'o2' });
+	// @ts-expect-error updatedAt is in protectFromCaller
+	void db.patch('posts', postId, { updatedAt: 1 });
+
+	// Replace writes a whole document; protected and locked columns may be left out.
+	void db.replace('posts', postId, { title: 'x', slug: 'x' });
+	// @ts-expect-error title is required: replace writes a whole document
+	void db.replace('posts', postId, { slug: 'x' });
+	// @ts-expect-error orgId is in lockAfterInsert: replace keeps its stored value
+	void db.replace('posts', postId, { title: 'x', slug: 'x', orgId: 'o' });
+	// @ts-expect-error the id is from another table
+	void db.replace('posts', userId, { title: 'x', slug: 'x' });
+
+	// A forwarded object or a spread that carries a blocked column is a type error,
+	// not only an object literal.
+	// @ts-expect-error authorId and updatedAt are in protectFromCaller
+	void db.insert('posts', args);
+	// @ts-expect-error authorId and updatedAt are in protectFromCaller
+	void db.insert('posts', { ...args });
+	// @ts-expect-error orgId is in lockAfterInsert
+	void db.patch('posts', postId, { title: args.title, orgId: args.orgId });
+	// Picking the fields works.
+	const { authorId: _authorId, updatedAt: _updatedAt, ...rest } = args;
+	void db.insert('posts', rest);
+}
+
+void assertWriteTypes;
+
+function assertEscapeHatchTypes(
 	ctx: MutationCtxForSchema<typeof schema>,
 	postId: GenericId<'posts'>,
 	args: { title: string; slug: string; authorId: string; orgId: string; updatedAt: number },
 ) {
-	const { wrapDb } = verifyConfig(schema, {
-		columns: {
-			posts: {
-				orgId: { frozen: true },
-				authorId: { value: 'system', managedByConfigOnly: true, frozen: true },
-				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-			},
-		},
-	});
+	const verified = blog.wrapDb(ctx);
 
-	// A forwarded object or a spread that carries a blocked column is a type error,
-	// not only an object literal.
-	// @ts-expect-error authorId is managedByConfigOnly
-	void wrapDb(ctx).db.insert('posts', args);
-	// @ts-expect-error authorId is managedByConfigOnly
-	void wrapDb(ctx).db.insert('posts', { ...args });
-	// @ts-expect-error orgId is frozen
-	void wrapDb(ctx).db.patch('posts', postId, { title: args.title, orgId: args.orgId });
-	// @ts-expect-error authorId and updatedAt are managedByConfigOnly
-	void wrapDb(ctx).db.patch('posts', postId, { ...args });
+	// skip lifts the column rules it names, and only those.
+	void verified.dangerouslyInsert('posts', args, { skip: ['protectFromCaller'] });
+	void verified.dangerouslyPatch('posts', postId, { orgId: 'o2' }, { skip: ['lockAfterInsert'] });
+	// authorId is in both lists, so a patch of it skips both.
+	void verified.dangerouslyPatch('posts', postId, { authorId: 'a' }, { skip: ['protectFromCaller', 'lockAfterInsert'] });
+	// @ts-expect-error authorId is also in protectFromCaller
+	void verified.dangerouslyPatch('posts', postId, { authorId: 'a' }, { skip: ['lockAfterInsert'] });
+	// @ts-expect-error skipping uniqueRow lifts no column rule
+	void verified.dangerouslyInsert('posts', args, { skip: ['uniqueRow'] });
+	void verified.dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', orgId: 'o' }, { skip: ['lockAfterInsert'] });
+	// @ts-expect-error title is still required
+	void verified.dangerouslyReplace('posts', postId, { slug: 'x' }, { skip: ['lockAfterInsert'] });
+	// @ts-expect-error the options say which rules are skipped
+	void verified.dangerouslyPatch('posts', postId, { orgId: 'o2' });
 
-	// Picking the fields works, and the escape hatches accept the whole object.
-	const { authorId: _authorId, updatedAt: _updatedAt, ...rest } = args;
-	void wrapDb(ctx).db.insert('posts', rest);
-	void wrapDb(ctx).db.patch('posts', postId, { title: args.title });
-	void wrapDb(ctx).dangerouslyInsert('posts', args);
-	void wrapDb(ctx).dangerouslyPatch('posts', postId, args);
+	// With extensions skipped too, nothing writes a protected column, so a
+	// required one must be passed. (slug is required and only protected.)
+	const slugProtected = verifyConfig(schema, { protectFromCaller: { posts: ['slug'] } });
+	const own = slugProtected.wrapDb(ctx);
+	const bothSkipped = { skip: ['protectFromCaller', 'extensions'] } as const;
+	void own.dangerouslyInsert('posts', { title: 'x', slug: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void own.dangerouslyInsert('posts', { title: 'x', authorId: 'a' }, bothSkipped);
+	void own.dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void own.dangerouslyReplace('posts', postId, { title: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void slugProtected.verify.dryRunInsert(ctx, 'posts', { title: 'x', authorId: 'a' }, bothSkipped);
+	// @ts-expect-error Property 'slug' is missing: no extension runs to write it
+	void slugProtected.verify.dryRunReplace(ctx, 'posts', postId, { title: 'x', authorId: 'a' }, bothSkipped);
+	// Only protectFromCaller skipped: an extension may still write it.
+	void own.dangerouslyInsert('posts', { title: 'x', authorId: 'a' }, { skip: ['protectFromCaller'] });
+	// Only extensions skipped: slug stays blocked (and the runtime says no extension wrote it).
+	// @ts-expect-error Type 'string' is not assignable to type 'ProtectedColumnBlocked'
+	void own.dangerouslyInsert('posts', { title: 'x', slug: 'x', authorId: 'a' }, { skip: ['extensions'] });
 
 	// With { skipAllRules: true } they take Convex's own input: no column is
-	// blocked, and no value is filled in, so every required column must be passed.
+	// blocked, and no extension runs, so every required column must be passed.
 	const skipAllRules = { skipAllRules: true } as const;
-	void wrapDb(ctx).dangerouslyInsert('posts', args, skipAllRules);
-	void wrapDb(ctx).dangerouslyPatch('posts', postId, args, skipAllRules);
-	void wrapDb(ctx).dangerouslyReplace('posts', postId, args, skipAllRules);
-	// Without the flag, a column with a value may be left out...
-	void wrapDb(ctx).dangerouslyInsert('posts', { title: 'x', slug: 'x', orgId: 'o' });
-	// @ts-expect-error ...but with it, authorId is required: nothing is filled in
-	void wrapDb(ctx).dangerouslyInsert('posts', { title: 'x', slug: 'x', orgId: 'o' }, skipAllRules);
+	void verified.dangerouslyInsert('posts', args, skipAllRules);
+	void verified.dangerouslyPatch('posts', postId, args, skipAllRules);
+	void verified.dangerouslyReplace('posts', postId, args, skipAllRules);
+	// @ts-expect-error authorId is required: no extension fills anything in
+	void verified.dangerouslyInsert('posts', { title: 'x', slug: 'x' }, skipAllRules);
 	// @ts-expect-error the flag is skipAllRules: true, not false
-	void wrapDb(ctx).dangerouslyInsert('posts', args, { skipAllRules: false });
+	void verified.dangerouslyInsert('posts', args, { skipAllRules: false });
+	// @ts-expect-error skip and skipAllRules don't go together
+	void verified.dangerouslyPatch('posts', postId, { title: 'x' }, { skip: ['links'], skipAllRules: true });
 }
 
-void assertForwardedObjectsAreChecked;
+void assertEscapeHatchTypes;
 
-function assertReplaceTypes(
+async function assertCheckTypes(
+	queryCtx: QueryCtx,
 	ctx: MutationCtxForSchema<typeof schema>,
 	postId: GenericId<'posts'>,
-	userId: GenericId<'users'>,
-	args: { title: string; slug: string; orgId: string },
 ) {
-	const { wrapDb } = verifyConfig(schema, {
-		columns: {
-			posts: {
-				status: { value: 'draft' },
-				orgId: { frozen: true },
-				authorId: { value: 'system', managedByConfigOnly: true, frozen: true },
-				updatedAt: { value: () => Date.now(), managedByConfigOnly: true },
-			},
-		},
-	});
+	const { verify } = blog;
 
-	// Same input as insert: columns with a value are optional; frozen and managed are blocked.
-	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x' });
-	// @ts-expect-error title is required: replace writes a whole document
-	void wrapDb(ctx).db.replace('posts', postId, { slug: 'x' });
-	// @ts-expect-error orgId is frozen: replace keeps its stored value
-	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x', orgId: 'o' });
-	// @ts-expect-error orgId is frozen, also in a forwarded object
-	void wrapDb(ctx).db.replace('posts', postId, args);
-	// @ts-expect-error updatedAt is managedByConfigOnly
-	void wrapDb(ctx).db.replace('posts', postId, { title: 'x', slug: 'x', updatedAt: 1 });
-	// @ts-expect-error the id is from another table
-	void wrapDb(ctx).db.replace('posts', userId, { title: 'x', slug: 'x' });
-	// @ts-expect-error the id is from another table
-	void wrapDb(ctx).db.patch('posts', userId, { title: 'x' });
+	// The direct checks take a query's ctx, a mutation's or a verified one.
+	const unique = await verify.uniqueColumn(queryCtx, 'users', { email: 'a@x.com' });
+	if (!unique.ok) {
+		const conflict = unique.errors[0]!;
+		if (conflict.code === 'UNIQUE_COLUMN_VERIFICATION_ERROR') {
+			const existingId: string = conflict.existingId;
+			void existingId;
+		}
+	}
+	void verify.uniqueColumn(ctx, 'users', 'user-id' as GenericId<'users'>, { username: 'alice' });
+	void verify.uniqueRow(blog.wrapDb(ctx), 'posts', { slug: 'hello', authorId: 'a' });
+	void verify.uniqueRow(queryCtx, 'posts', postId, { slug: 'updated' });
+	// @ts-expect-error wrong field for posts
+	void verify.uniqueRow(queryCtx, 'posts', { email: 'a@x.com' });
 
-	// dangerouslyReplace takes any column; frozen ones are optional (kept when left out).
-	void wrapDb(ctx).dangerouslyReplace('posts', postId, args);
-	void wrapDb(ctx).dangerouslyReplace('posts', postId, { title: 'x', slug: 'x', authorId: 'a', updatedAt: 1 });
-	// @ts-expect-error title is still required
-	void wrapDb(ctx).dangerouslyReplace('posts', postId, { slug: 'x' });
+	// A dry run returns the data the write would store, or every error.
+	const dry = await verify.dryRunInsert(queryCtx, 'posts', { title: 'x', slug: 'x', orgId: 'o' });
+	if (dry.ok) {
+		const title: string = dry.data.title;
+		void title;
+	} else {
+		const codes: string[] = dry.errors.map((error) => error.code);
+		void codes;
+	}
+	void verify.dryRunPatch(ctx, 'posts', postId, { title: 'x' });
+	void verify.dryRunReplace(ctx, 'posts', postId, { title: 'x', slug: 'x' });
+	void verify.dryRunDelete(queryCtx, 'posts', postId);
+	// @ts-expect-error updatedAt is in protectFromCaller, in a dry run too
+	void verify.dryRunInsert(queryCtx, 'posts', { title: 'x', slug: 'x', updatedAt: 1 });
+	void verify.dryRunInsert(queryCtx, 'posts', { title: 'x', slug: 'x', updatedAt: 1 }, { skip: ['protectFromCaller'] });
+	// @ts-expect-error not a rule name
+	void verify.dryRunPatch(queryCtx, 'posts', postId, { title: 'x' }, { skip: ['frozen'] });
+	// @ts-expect-error a dry run needs auth, for the extensions
+	void verify.dryRunInsert({ db: queryCtx.db }, 'posts', { title: 'x', slug: 'x' });
+
+	// The direct checks are there only for what is configured.
+	const none = verifyConfig(schema, {});
+	// @ts-expect-error uniqueColumn was not configured
+	void none.verify.uniqueColumn;
+	// @ts-expect-error there are no links
+	void none.verify.findBrokenLinks;
+	// @ts-expect-error the config isn't returned
+	void none.config;
 }
 
-void assertReplaceTypes;
+void assertCheckTypes;
 
-async function assertFindViolationsTypes(
-	queryCtx: { db: GenericDatabaseReader<DataModelForSchema<typeof schema>> },
+function assertValueShapesAndUnionTables(
 	ctx: MutationCtxForSchema<typeof schema>,
+	eventId: GenericId<'events'>,
 ) {
+	const shapes = verifyConfig(schema, {
+		protectFromCaller: { settings: ['meta'], events: ['createdBy'] },
+		lockAfterInsert: { settings: ['labels'] },
+	});
+	const { db } = shapes.wrapDb(ctx);
+
+	void db.insert('settings', { title: 'Settings', limits: {}, labels: [], extra: null });
+	void db.patch('settings', 'id' as GenericId<'settings'>, { limits: { seats: 5 }, extra: [1, 'two'] });
+	// @ts-expect-error labels is in lockAfterInsert
+	void db.patch('settings', 'id' as GenericId<'settings'>, { labels: ['new'] });
+
+	// Union tables keep each member's columns, with and without rules.
+	void db.insert('events', { kind: 'click', x: 1 });
+	void db.insert('events', { kind: 'view', page: '/home' });
+	void db.patch('events', eventId, { x: 2 });
+	// @ts-expect-error a member's columns don't mix with another's
+	void db.insert('events', { kind: 'view', x: 1 });
+	// @ts-expect-error createdBy is protected in every member
+	void db.insert('events', { kind: 'click', x: 1, createdBy: 'me' });
+
+	// A blocked column is blocked in every member, not only the ones that have
+	// it: a forwarded object can't carry it in through another member.
+	const rules = verifyConfig(schema, {
+		protectFromCaller: { events: ['x'] },
+		lockAfterInsert: { events: ['page'] },
+	});
+	const eventsDb = rules.wrapDb(ctx).db;
+	const view = { kind: 'view' as const, page: '/', x: 123 };
+	// @ts-expect-error Types of property 'x' are incompatible: 'number' is not assignable to 'ProtectedColumnBlocked'
+	void eventsDb.insert('events', view);
+	const viewPatch = { kind: 'view' as const, x: 2 };
+	// @ts-expect-error Type 'number' is not assignable to type 'ProtectedColumnBlocked'
+	void eventsDb.patch('events', eventId, viewPatch);
+	const click = { kind: 'click' as const, page: '/' };
+	// @ts-expect-error Type 'string' is not assignable to type 'LockedColumnBlocked': page is locked in the click member too
+	void eventsDb.replace('events', eventId, click);
+	void eventsDb.insert('events', { kind: 'view', page: '/' });
+	void eventsDb.replace('events', eventId, { kind: 'click' });
+
+	const empty = verifyConfig(schema, {});
+	void empty.wrapDb(ctx).db.insert('events', { kind: 'click', x: 1 });
+	void empty.wrapDb(ctx).db.patch('events', eventId, { page: '/about' });
+}
+
+void assertValueShapesAndUnionTables;
+
+async function assertFindViolationsTypes(queryCtx: QueryCtx, ctx: MutationCtxForSchema<typeof schema>) {
 	// There even with an empty config: it audits an index before a rule is on.
 	const { verify, wrapDb } = verifyConfig(schema, {});
 	const page = await verify.findViolations(queryCtx, 'users', 'by_username', { cursor: null, numItems: 100 });

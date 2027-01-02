@@ -1,7 +1,6 @@
 import { query } from "./_generated/server";
 import { mutation } from "./functions";
-import { v } from "convex/values";
-import schema from "./schema";
+import { ConvexError, v } from "convex/values";
 import { verify } from "./verify";
 
 export const listDefaultProfiles = query({
@@ -21,19 +20,15 @@ export const createDefaultProfile = mutation({
 	},
 });
 
-export const previewDefaultProfile = mutation({
+export const previewDefaultProfile = query({
 	args: {
 		label: v.string(),
 	},
 	handler: async (ctx, args) => {
-		// Applies the column rules without writing anything.
-		return verify.columns({
-			ctx,
-			tableName: "defaultProfiles",
-			operation: "insert",
-			schema,
-			data: args,
-		});
+		// Runs every rule and extension of the insert without writing: a query can do it.
+		const result = await verify.dryRunInsert(ctx, "defaultProfiles", args);
+		if (!result.ok) throw new ConvexError(result.errors[0]!);
+		return result.data;
 	},
 });
 
@@ -105,13 +100,13 @@ export const safePatchProtectedDoc = mutation({
 		const sent = {
 			title: args.title,
 			body: args.body,
-			// Only a real change of ownerId is sent, so the frozen rule has something to refuse.
+			// Only a real change of ownerId is sent, so lockAfterInsert has something to refuse.
 			...(args.ownerId && args.ownerId !== current?.ownerId ? { ownerId: args.ownerId } : {}),
 		};
 
-		// Throws COLUMN_RULE_ERROR when `sent` changes ownerId: it's frozen.
+		// Throws COLUMN_RULE_ERROR when `sent` changes ownerId: it's in lockAfterInsert.
 		// The cast only stands in for untyped input, to show the runtime check. Without
-		// it, TypeScript refuses the call (ownerId is typed FrozenColumnBlocked). Don't
+		// it, TypeScript refuses the call (ownerId is typed LockedColumnBlocked). Don't
 		// cast around that error in app code.
 		await ctx.db.patch("protectedDocs", args.id, sent as { title: string; body?: string });
 		return {
@@ -129,11 +124,17 @@ export const dangerousPatchProtectedDoc = mutation({
 		body: v.optional(v.string()),
 	},
 	handler: async (ctx, args) => {
-		await ctx.dangerouslyPatch("protectedDocs", args.id, {
-			title: args.title,
-			body: args.body,
-			...(args.ownerId ? { ownerId: args.ownerId } : {}),
-		});
+		// Skips lockAfterInsert only: every other rule still runs.
+		await ctx.dangerouslyPatch(
+			"protectedDocs",
+			args.id,
+			{
+				title: args.title,
+				body: args.body,
+				...(args.ownerId ? { ownerId: args.ownerId } : {}),
+			},
+			{ skip: ["lockAfterInsert"] },
+		);
 
 		return ctx.db.get("protectedDocs", args.id);
 	},

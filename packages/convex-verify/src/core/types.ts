@@ -14,12 +14,13 @@ import {
 	GenericDataModel,
 	WithOptionalSystemFields,
 } from 'convex/server';
-import { GenericId } from 'convex/values';
+import { GenericId, Value } from 'convex/values';
 
 import type { FindViolationsFn } from './findViolations';
-import type { FindBrokenLinksFn, FindStaleFn, RepairCopiesFn } from './linkAudits';
-import type { ConfigError, CopyKeysForTable } from './linkTypes';
-import type { ExtensionInput, ExtensionInputForSchema, ExtensionRecord } from './plugin';
+import type { FindBrokenLinksFn } from './linkAudits';
+import type { ConfigError } from './linkTypes';
+import type { LinkErrorData } from './links';
+import type { Extension, ExtensionInput, ExtensionInputForSchema } from './plugin';
 
 // =============================================================================
 // Utility Types
@@ -53,10 +54,6 @@ export type Exact<T, Shape> = T extends Shape
 // Base Types
 // =============================================================================
 
-export type BaseConfigReturn = {
-	config: Record<string, any>;
-};
-
 export type DMGeneric = DataModelFromSchemaDefinition<SchemaDefinition<any, boolean>>;
 
 export type DataModelForSchema<S extends SchemaDefinition<GenericSchema, boolean>> =
@@ -75,7 +72,7 @@ export type MutationCtxForSchema<S extends SchemaDefinition<GenericSchema, boole
  * What a `uniqueColumn` conflict adds to the `ConvexError`'s `data`, next to
  * `code: 'UNIQUE_COLUMN_VERIFICATION_ERROR'` and `message`. `existingId` is
  * the row that already has the value. A config error (an index with more
- * than one field) throws the same code without these fields.
+ * than one field) throws a plain `Error` when `verifyConfig` runs.
  */
 export type UniqueColumnConflict = {
 	tableName: string;
@@ -96,79 +93,89 @@ export type UniqueRowConflict = {
 	existingId: string;
 };
 
-/** The `data` of a uniqueness `ConvexError`. The conflict fields are there when a row conflicts. */
+/** The `data` of a uniqueness `ConvexError`, and an error in a check's result: always one conflict. */
 export type UniqueColumnErrorData = {
 	code: 'UNIQUE_COLUMN_VERIFICATION_ERROR';
 	message: string;
-} & Partial<UniqueColumnConflict>;
+} & UniqueColumnConflict;
 
 export type UniqueRowErrorData = {
 	code: 'UNIQUE_ROW_VERIFICATION_ERROR';
 	message: string;
-} & Partial<UniqueRowConflict>;
+} & UniqueRowConflict;
 
 // =============================================================================
-// Config Data Types
+// Other errors
 // =============================================================================
+
+/** The rules a write runs, by the name of their config key. `skip` takes these. */
+export type RuleName =
+	| 'protectFromCaller'
+	| 'lockAfterInsert'
+	| 'extensions'
+	| 'links'
+	| 'uniqueRow'
+	| 'uniqueColumn';
+
+/** The `data` of a `ConvexError` from `protectFromCaller` or `lockAfterInsert`. */
+export type ColumnRuleErrorData = {
+	code: 'COLUMN_RULE_ERROR';
+	message: string;
+	rule: 'protectFromCaller' | 'lockAfterInsert';
+	tableName: string;
+	column: string;
+};
+
+/** A patch, replace or delete was given an id from another table. */
+export type IdTableMismatchErrorData = {
+	code: 'ID_TABLE_MISMATCH_ERROR';
+	message: string;
+	tableName: string;
+};
+
+/** A patch or replace named a row that doesn't exist (anymore). */
+export type DocumentNotFoundErrorData = {
+	code: 'DOCUMENT_NOT_FOUND_ERROR';
+	message: string;
+	tableName: string;
+	id: string;
+};
 
 /**
- * What a column `value` function gets: who is signed in, and a database it can
- * only read. A value function can't write anything: what it returns is the
- * value for its own column, written as part of the insert or patch.
+ * A dry run's report of a `ConvexError` an extension threw. Writes rethrow the
+ * extension's own error; a dry run can only return data, so it keeps the
+ * extension's `ConvexError` data in `data`.
  */
-// Without a data model (`ColumnValueCtx`), it fits any app's columns: use it for
-// value functions that only need `auth`. Pass your DataModel to type `db` reads.
+export type ExtensionErrorData = {
+	code: 'EXTENSION_ERROR';
+	message: string;
+	data: Value;
+};
+
+/** Every error a write or a dry run can report. */
+export type VerifyErrorData =
+	| ColumnRuleErrorData
+	| UniqueColumnErrorData
+	| UniqueRowErrorData
+	| LinkErrorData
+	| IdTableMismatchErrorData
+	| DocumentNotFoundErrorData
+	| ExtensionErrorData;
+
+/** What a check without a write returns: `ok`, or every error it found. */
+export type CheckResult<E = VerifyErrorData> = { ok: true } | { ok: false; errors: E[] };
+
+/** What a dry run returns: the data the write would store, or every error it found. */
+export type DryRunResult<D> = { ok: true; data: D } | { ok: false; errors: VerifyErrorData[] };
+
+/**
+ * What extensions get as `ctx`: who is signed in, and a db that can only
+ * read. Extensions change the row being written, and nothing else.
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ColumnValueCtx<DM extends DMGeneric = any> = {
+export type ExtensionCtx<DM extends DMGeneric = any> = {
 	auth: Auth;
 	db: GenericDatabaseReader<DM>;
-};
-
-/** A column's value: static, or a function of the read-only ctx. */
-export type ColumnValue<DM extends DMGeneric, V> =
-	| V
-	| ((ctx: ColumnValueCtx<DM>) => V | Promise<V>);
-
-/**
- * A static `value` as written in the config. `verifyConfig` reads the config
- * with `const`, which makes array literals readonly, so arrays are accepted
- * readonly at any depth. Without this, an array value would fail the
- * constraint and TypeScript would silently drop every rule from the types.
- */
-type StaticValueInput<V> = 0 extends 1 & V
-	? unknown // a `v.any()` column: `any` here would widen the literal and fail the const check
-	: V extends readonly (infer E)[]
-		? readonly StaticValueInput<E>[]
-		: V extends object
-			? { [K in keyof V]: StaticValueInput<V[K]> }
-			: V;
-
-/**
- * The rule for one column.
- *
- * - `value`: the column's value. On insert it's used when the caller leaves the
- *   column out.
- * - `managedByConfigOnly: true`: the caller can never pass the column; `value`
- *   is written on insert and again on every patch. Needs a `value`.
- * - `frozen: true`: nobody can change the column after insert. It always wins,
- *   so `managedByConfigOnly` + `frozen` is written once, at insert.
- *
- * `ctx.dangerouslyInsert()`, `ctx.dangerouslyPatch()` and `ctx.dangerouslyReplace()`
- * lift `managedByConfigOnly` and `frozen`: they write exactly what you pass.
- */
-export type ColumnRule<DM extends DMGeneric, V> = {
-	value?: StaticValueInput<V> | ((ctx: ColumnValueCtx<DM>) => V | Promise<V>);
-	managedByConfigOnly?: true;
-	frozen?: true;
-};
-
-export type ColumnsConfigData<DM extends DMGeneric> = {
-	[K in keyof DM]?: {
-		[column in keyof WithoutSystemFields<DM[K]['document']>]?: ColumnRule<
-			DM,
-			DM[K]['document'][column]
-		>;
-	};
 };
 
 // =============================================================================
@@ -279,13 +286,34 @@ export type UniqueColumnConfigData<DM extends DMGeneric> = {
 };
 
 // =============================================================================
+// Column rules
+// =============================================================================
+
+/** The columns of table K, without system fields. Every column of every member of a union table. */
+export type ColumnName<DM extends DMGeneric, K extends keyof DM> = DM[K]['document'] extends infer D
+	? D extends unknown
+		? Exclude<keyof D, '_id' | '_creationTime'> & string
+		: never
+	: never;
+
+/** `protectFromCaller` and `lockAfterInsert`: table → the columns the rule applies to. */
+export type ColumnListConfig<DM extends DMGeneric> = {
+	[K in keyof DM]?: readonly ColumnName<DM, K>[];
+};
+
+// =============================================================================
 // VerifyConfig Types
 // =============================================================================
 
 export type VerifyConfigInput<S extends SchemaDefinition<GenericSchema, boolean>> = {
-	columns?: ColumnsConfigData<DataModelForSchema<S>>;
+	/** Columns callers can't pass. An extension writes them. */
+	protectFromCaller?: ColumnListConfig<DataModelForSchema<S>>;
+	/** Columns set on insert that nobody changes after, extensions included. */
+	lockAfterInsert?: ColumnListConfig<DataModelForSchema<S>>;
 	uniqueRow?: UniqueRowConfigData<DataModelForSchema<S>>;
 	uniqueColumn?: UniqueColumnConfigData<DataModelForSchema<S>>;
+	/** @deprecated Removed in 3.0: use `protectFromCaller`, `lockAfterInsert` and an extension. */
+	columns?: RemovedConfigKey<'columns'>;
 };
 
 /**
@@ -294,118 +322,68 @@ export type VerifyConfigInput<S extends SchemaDefinition<GenericSchema, boolean>
  * `VerifyConfigInput`, so an extension's schema can't steer schema inference.
  */
 type ExtensionFor<S extends SchemaDefinition<GenericSchema, boolean>> =
-	| ExtensionRecord<string, unknown, ExtensionInputForSchema<S>>
-	| ExtensionRecord<string, unknown, ExtensionInput>;
+	| Extension<ExtensionInputForSchema<S>>
+	| Extension<ExtensionInput>;
 
-type AllowedVerifyConfigKeys = 'columns' | 'uniqueRow' | 'uniqueColumn' | 'extensions' | 'links';
+type AllowedVerifyConfigKeys =
+	| 'protectFromCaller'
+	| 'lockAfterInsert'
+	| 'uniqueRow'
+	| 'uniqueColumn'
+	| 'extensions'
+	| 'links';
 
-/** Rejects a rule on a copy column: its value always comes from the row it's linked to. */
-type CheckNoCopyRules<VC, C> = {
-	[TN in keyof C]: {
-		[Col in keyof C[TN]]: Col extends CopyKeysForTable<VC, TN>
-			? ConfigError<`"${Col & string}" is a copy in "links", so it can't have a rule: its value always comes from the linked row`>
-			: unknown;
-	};
-};
-
-/** The top-level columns an index is on. */
-type IndexColumns<DM extends DMGeneric, TN, I> = TN extends keyof DM
-	? I extends keyof DM[TN]['indexes']
-		? DM[TN]['indexes'][I][number] extends infer Field
-			? Field extends `${infer Column}.${string}`
-				? Column
-				: Field
-			: never
-		: never
+/** Keys removed in 3.0, with what to use instead. */
+type RemovedConfigKey<K> = K extends 'columns'
+	? ConfigError<'"columns" was removed in 3.0. Use protectFromCaller and lockAfterInsert (lists of columns), and an extension to write values'>
 	: never;
-
-/** Rejects a uniqueness rule on an index that has a copy column in it. */
-type CheckNoCopyInUnique<DM extends DMGeneric, VC, U> = {
-	[TN in keyof U]: [CopyKeysForTable<VC, TN>] extends [never]
-		? unknown
-		: {
-				[N in keyof U[TN]]: Extract<
-					IndexColumns<DM, TN, U[TN][N] extends { index: infer I } ? I : U[TN][N]>,
-					CopyKeysForTable<VC, TN>
-				> extends infer Copy extends string
-					? [Copy] extends [never]
-						? unknown
-						: ConfigError<`this index has "${Copy}" in it, which is a copy in "links". Use the link column in the index instead.`>
-					: unknown;
-			};
-};
-
-/**
- * Rejects `managedByConfigOnly` without a `value`: the caller can't pass the
- * column, so nothing would ever write it.
- */
-type CheckColumnRules<C> = {
-	[TN in keyof C]: {
-		[Col in keyof C[TN]]: C[TN][Col] extends { managedByConfigOnly: true }
-			? C[TN][Col] extends { value: unknown }
-				? unknown
-				: { value: "managedByConfigOnly needs a value: the caller can't pass one" }
-			: unknown;
-	};
-};
-
-type ColumnRuleKey = 'value' | 'managedByConfigOnly' | 'frozen';
-
-/**
- * Rejects unknown tables, columns and rule keys. It stops at the rule: each
- * `value` is checked against its column's type by `VerifyConfigInput`, so object,
- * record and `v.any()` values aren't walked key by key.
- */
-type ExactColumns<DM extends DMGeneric, C> = {
-	[TN in keyof C]: TN extends keyof DM
-		? {
-				[Col in keyof C[TN]]: Col extends keyof WithoutSystemFields<DM[TN]['document']>
-					? { [R in keyof C[TN][Col]]: R extends ColumnRuleKey ? C[TN][Col][R] : never }
-					: never;
-			}
-		: never;
-};
-
-export type ValidateColumnsInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	C,
-> = ExactColumns<DataModelForSchema<S>, C> & CheckColumnRules<C>;
 
 export type ValidateVerifyConfig<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 > = VC extends object
 	? {
-			[K in keyof VC]: K extends 'columns'
-				? ValidateColumnsInput<S, VC[K]> & CheckNoCopyRules<VC, VC[K]>
+			[K in keyof VC]: K extends 'protectFromCaller' | 'lockAfterInsert'
+				? Exact<VC[K], ColumnListConfig<DataModelForSchema<S>>>
 				: K extends 'uniqueRow'
-					? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>> &
-							CheckNoCopyInUnique<DataModelForSchema<S>, VC, VC[K]>
+					? Exact<VC[K], UniqueRowConfigData<DataModelForSchema<S>>>
 					: K extends 'uniqueColumn'
-						? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>> &
-								CheckNoCopyInUnique<DataModelForSchema<S>, VC, VC[K]>
+						? Exact<VC[K], UniqueColumnConfigData<DataModelForSchema<S>>>
 						: K extends 'extensions'
 							? readonly ExtensionFor<S>[]
 							: K extends 'links'
-								? unknown // checked by LinksParam
-								: never;
+								? [VC[K]] extends [undefined]
+									? never // like the other keys: leave it out rather than pass undefined
+									: unknown // checked by LinksParam
+								: [RemovedConfigKey<K>] extends [never]
+									? never
+									: RemovedConfigKey<K>;
 	  } & {
-			[K in Exclude<keyof VC, AllowedVerifyConfigKeys>]: never;
+			[K in Exclude<keyof VC, AllowedVerifyConfigKeys>]: [RemovedConfigKey<K>] extends [never]
+				? never
+				: RemovedConfigKey<K>;
 	  }
 	: never;
 
 // =============================================================================
-// Type Extraction Helpers
+// Write input types
 // =============================================================================
 
-export type HasKey<T, K extends PropertyKey> = K extends keyof T ? true : false;
+/** The columns `rule` lists for table TN. */
+export type ListedColumns<VC, Rule extends 'protectFromCaller' | 'lockAfterInsert', TN> =
+	VC extends { [R in Rule]: infer C }
+		? TN extends keyof C
+			? C[TN] extends readonly (infer K)[]
+				? K
+				: never
+			: never
+		: never;
 
-/** The `columns` rules configured for table `TN`. */
-export type ColumnRulesForTable<VC, TN> = VC extends { columns: infer C }
-	? TN extends keyof C
-		? C[TN]
-		: {}
-	: {};
+/** Columns of TN that callers can't pass. */
+export type ProtectedKeysForTable<VC, TN> = ListedColumns<VC, 'protectFromCaller', TN>;
+
+/** Columns of TN that can't change after insert. */
+export type LockedKeysForTable<VC, TN> = ListedColumns<VC, 'lockAfterInsert', TN>;
 
 /**
  * Stops TypeScript inferring a union of tables from a mismatched id, so an id
@@ -413,27 +391,6 @@ export type ColumnRulesForTable<VC, TN> = VC extends { columns: infer C }
  * own `ctx.db.patch`).
  */
 export type NonUnion<T> = T extends never ? never : T;
-
-type KeysWhere<R, Match> = {
-	[K in keyof R]-?: R[K] extends Match ? K : never;
-}[keyof R];
-
-/** Columns of `TN` with a `value`: optional on insert. */
-export type ValueKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { value: unknown }>;
-
-/** Columns of `TN` only the config writes: never in insert or patch input. */
-export type ManagedKeysForTable<VC, TN> = KeysWhere<
-	ColumnRulesForTable<VC, TN>,
-	{ managedByConfigOnly: true }
->;
-
-/** Columns of `TN` that can't change after insert: never in patch or replace input. */
-export type FrozenKeysForTable<VC, TN> = KeysWhere<ColumnRulesForTable<VC, TN>, { frozen: true }>;
-
-/** `MakeOptional` for each member of a union. */
-type DistributiveMakeOptional<T, K extends PropertyKey> = T extends unknown
-	? MakeOptional<T, K & keyof T>
-	: never;
 
 type DocFor<
 	S extends SchemaDefinition<GenericSchema, boolean>,
@@ -446,152 +403,118 @@ type DocFor<
  * or a spread (`ctx.db.patch("posts", id, args)`), where TypeScript wouldn't flag
  * an unknown key.
  */
-export type ManagedColumnBlocked = {
-	readonly 'managedByConfigOnly: only the config writes this column. Use ctx.dangerouslyInsert(), ctx.dangerouslyPatch() or ctx.dangerouslyReplace() to set it.': never;
+export type ProtectedColumnBlocked = {
+	readonly 'protectFromCaller: callers can\'t write this column, an extension does. To set it anyway, use ctx.dangerouslyInsert/Patch/Replace(..., { skip: ["protectFromCaller"] }).': never;
 };
-export type FrozenColumnBlocked = {
-	readonly "frozen: this column can't change after insert. Use ctx.dangerouslyPatch() or ctx.dangerouslyReplace() to change it.": never;
-};
-
-export type CopyColumnBlocked = {
-	readonly "a copy in links: it always holds the linked row's value. Change the row it's copied from instead.": never;
+export type LockedColumnBlocked = {
+	readonly 'lockAfterInsert: this column can\'t change after insert. To change it anyway, use ctx.dangerouslyPatch/Replace(..., { skip: ["lockAfterInsert"] }).': never;
 };
 
-/** Columns of `TN` that `insert` / `patch` / `replace` don't take. */
-type BlockedOnInsert<VC, TN> = ManagedKeysForTable<VC, TN> | CopyKeysForTable<VC, TN>;
-type BlockedOnUpdate<VC, TN> = BlockedOnInsert<VC, TN> | FrozenKeysForTable<VC, TN>;
+type WriteOperation = 'insert' | 'patch' | 'replace';
 
-/** `Doc` with the copy columns blocked, for the escape hatches: those can't set them either. */
-type WithoutCopies<Doc, Copies extends PropertyKey> = [Copies] extends [never]
-	? Doc
-	: Doc extends unknown
-		? Omit<Doc, Copies & keyof Doc> & { [K in Copies & keyof Doc]?: CopyColumnBlocked }
+/**
+ * What a write accepts. `Skip` is the rules the write skips (the escape
+ * hatches' `skip` option): a skipped rule's columns can be passed.
+ *
+ * - insert: protected columns are blocked and optional (an extension writes them).
+ * - patch: protected and locked columns are blocked; everything is optional.
+ * - replace: like insert, and locked columns are blocked and optional too (a
+ *   replace keeps their stored value).
+ * - with `extensions` skipped, no extension writes the protected columns, so
+ *   they keep the schema's optionality (when `protectFromCaller` is skipped too;
+ *   otherwise they stay blocked).
+ *
+ * On a union table a blocked column is blocked in every member, not only the
+ * ones that have it, so a forwarded object can't carry it in through another
+ * member.
+ */
+export type WriteInput<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	VC,
+	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+	Op extends WriteOperation,
+	Skip extends RuleName = never,
+> =
+	DocFor<S, TN> extends infer Doc
+		? Doc extends unknown
+			? WriteInputFor<
+					Doc,
+					Op,
+					ActiveProtected<VC, TN, Skip>,
+					Exclude<ActiveLocked<VC, TN, Op, Skip>, ActiveProtected<VC, TN, Skip>>,
+					| ('extensions' extends Skip ? never : ProtectedKeysForTable<VC, TN>)
+					| (Op extends 'replace' ? LockedKeysForTable<VC, TN> : never)
+				>
+			: never
 		: never;
 
-/** What `insert` accepts: managed columns are blocked, and columns with a value are optional. */
+/** Protected columns the write doesn't skip. */
+type ActiveProtected<VC, TN, Skip> = 'protectFromCaller' extends Skip ? never : ProtectedKeysForTable<VC, TN>;
+
+/** Locked columns the write doesn't skip. Insert sets them, so it never blocks them. */
+type ActiveLocked<VC, TN, Op, Skip> = Op extends 'insert'
+	? never
+	: 'lockAfterInsert' extends Skip
+		? never
+		: LockedKeysForTable<VC, TN>;
+
+/** Protected and Locked may name columns of other members of a union table: they're blocked here too. */
+type WriteInputFor<Doc, Op, Protected extends PropertyKey, Locked extends PropertyKey, Optional extends PropertyKey> =
+	Prettify<
+		(Op extends 'patch'
+			? Partial<Omit<Doc, Protected | Locked>>
+			: MakeOptional<Omit<Doc, Protected | Locked>, Optional>) & {
+			[K in Protected]?: ProtectedColumnBlocked;
+		} & {
+			[K in Locked]?: LockedColumnBlocked;
+		}
+	>;
+
 export type InsertInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> =
-	DocFor<S, TN> extends infer Doc
-		? Doc extends unknown
-			? Prettify<
-					MakeOptional<
-						Omit<Doc, BlockedOnInsert<VC, TN> & keyof Doc>,
-						ValueKeysForTable<VC, TN> & keyof Doc
-					> & {
-						[K in BlockedOnInsert<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
-							? CopyColumnBlocked
-							: ManagedColumnBlocked;
-					}
-				>
-			: never
-		: never;
+	Skip extends RuleName = never,
+> = WriteInput<S, VC, TN, 'insert', Skip>;
 
-/** What `patch` accepts: managed and frozen columns are blocked. */
 export type PatchInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> =
-	DocFor<S, TN> extends infer Doc
-		? Doc extends unknown
-			? Prettify<
-					Partial<
-						Omit<Doc, BlockedOnUpdate<VC, TN> & keyof Doc>
-					> & {
-						[K in BlockedOnUpdate<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
-							? CopyColumnBlocked
-							: K extends ManagedKeysForTable<VC, TN>
-								? ManagedColumnBlocked
-								: FrozenColumnBlocked;
-					}
-				>
-			: never
-		: never;
+	Skip extends RuleName = never,
+> = WriteInput<S, VC, TN, 'patch', Skip>;
 
-/**
- * What `replace` accepts: the same as `insert`, but frozen columns are blocked
- * too, because replace keeps their stored value.
- */
 export type ReplaceInput<
 	S extends SchemaDefinition<GenericSchema, boolean>,
 	VC,
 	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> =
-	DocFor<S, TN> extends infer Doc
-		? Doc extends unknown
-			? Prettify<
-					MakeOptional<
-						Omit<Doc, BlockedOnUpdate<VC, TN> & keyof Doc>,
-						ValueKeysForTable<VC, TN> & keyof Doc
-					> & {
-						[K in BlockedOnUpdate<VC, TN> & keyof Doc]?: K extends CopyKeysForTable<VC, TN>
-							? CopyColumnBlocked
-							: K extends FrozenKeysForTable<VC, TN>
-								? FrozenColumnBlocked
-								: ManagedColumnBlocked;
-					}
-				>
-			: never
-		: never;
-
-/**
- * What `dangerouslyReplace` accepts: any column. Columns with a value are
- * optional, and so are frozen columns, which keep their stored value when
- * left out.
- */
-export type DangerousReplaceInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = DistributiveMakeOptional<
-	WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>,
-	ValueKeysForTable<VC, TN> | FrozenKeysForTable<VC, TN>
->;
-
-/** What `dangerouslyInsert` accepts: any column except copies; columns with a value are optional. */
-export type DangerousInsertInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = DistributiveMakeOptional<
-	WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>,
-	ValueKeysForTable<VC, TN>
->;
-
-/** What `dangerouslyPatch` accepts: any column except copies. */
-export type DangerousPatchInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-> = Partial<WithoutCopies<DocFor<S, TN>, CopyKeysForTable<VC, TN>>>;
+	Skip extends RuleName = never,
+> = WriteInput<S, VC, TN, 'replace', Skip>;
 
 // =============================================================================
 // Verified db (wrapDb)
 // =============================================================================
 
 /**
- * `ctx.db` after `wrapDb(ctx)`: reads are Convex's own; `insert`, `patch` and
- * `replace` run the rules and are typed by them. Every write takes the table
- * name.
+ * `ctx.db` after `wrapDb(ctx)`: reads are Convex's own; `insert`, `patch`,
+ * `replace` and `delete` run the rules and are typed by them. Every write
+ * takes the table name.
  */
 export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boolean>, VC> = Omit<
 	GenericDatabaseWriter<DataModelForSchema<S>>,
 	'insert' | 'patch' | 'replace' | 'delete'
 > & {
 	/**
-	 * Inserts a document through the rules. Columns with a `value` are optional;
-	 * `managedByConfigOnly` columns can't be passed: use `ctx.dangerouslyInsert()`.
+	 * Inserts a document through the rules. `protectFromCaller` columns can't be
+	 * passed: an extension writes them.
 	 */
 	insert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		value: InsertInput<S, VC, TN>,
 	): Promise<GenericId<TN>>;
 	/**
-	 * Patches a document through the rules. `frozen` and `managedByConfigOnly`
-	 * columns can't be passed: use `ctx.dangerouslyPatch()`.
+	 * Patches a document through the rules. `protectFromCaller` and
+	 * `lockAfterInsert` columns can't be passed.
 	 */
 	patch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
@@ -600,8 +523,8 @@ export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boo
 	): Promise<void>;
 	/**
 	 * Replaces a document through the rules: plain columns you leave out are
-	 * removed, frozen columns keep their stored value. To pass a `frozen` or
-	 * `managedByConfigOnly` column, use `ctx.dangerouslyReplace()`.
+	 * removed, `lockAfterInsert` columns keep their stored value.
+	 * `protectFromCaller` and `lockAfterInsert` columns can't be passed.
 	 */
 	replace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
@@ -609,8 +532,8 @@ export type VerifiedDatabaseWriter<S extends SchemaDefinition<GenericSchema, boo
 		value: ReplaceInput<S, VC, TN>,
 	): Promise<void>;
 	/**
-	 * Deletes a document, and applies `onDelete` of every link that points at it.
-	 * The id must belong to the named table.
+	 * Deletes a document. Refused while rows point at it through a link. The id
+	 * must belong to the named table.
 	 */
 	delete<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
@@ -665,83 +588,84 @@ type ConvexWriterCompatibility<DM extends GenericDataModel> = {
 	delete(this: ConvexCompatibilityOnly, id: GenericId<TableNamesInDataModel<DM>>): Promise<void>;
 };
 
-/**
- * The last argument of the escape hatches. Pass `{ skipAllRules: true }` to
- * skip everything convex-verify does for that write.
- */
-export type DangerousWriteOptions = {
-	/**
-	 * Skip column rules, extensions and uniqueness checks: the value is written
-	 * as passed, like Convex's own `ctx.db` call, and typed like it. Triggers
-	 * still run.
-	 */
-	skipAllRules: true;
+/** `{ skip: [...] }`: the rules this write skips, by name. Every other rule still runs. */
+export type SkipRulesOption<Skip extends readonly RuleName[] = readonly RuleName[]> = {
+	skip: Skip;
 };
 
 /**
- * The escape hatches on a verified ctx. Each writes exactly what you pass
- * through `ctx.db`, so Triggers still run. By default they lift
- * `managedByConfigOnly` and `frozen` for that write, and extensions and
- * uniqueness checks still run. With `{ skipAllRules: true }` they skip
- * convex-verify entirely. Call them as methods of ctx
- * (`ctx.dangerouslyPatch(...)`), not detached.
+ * `{ skipAllRules: true }`: Convex's own write. convex-verify does nothing,
+ * and the value is typed like Convex's. Triggers still run.
+ */
+export type SkipAllRulesOption = {
+	skipAllRules: true;
+};
+
+/** The last argument of the escape hatches: which rules to skip. Required. */
+export type DangerousWriteOptions = SkipRulesOption | SkipAllRulesOption;
+
+/**
+ * The escape hatches on a verified ctx. Each says which rules it skips:
+ * `{ skip: ["lockAfterInsert"] }` skips only those, `{ skipAllRules: true }`
+ * skips convex-verify entirely. They write through `ctx.db`, so Triggers still
+ * run. Call them as methods of ctx (`ctx.dangerouslyPatch(...)`), not detached.
  */
 export type VerifiedEscapeHatches<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
-	/**
-	 * Inserts exactly what you pass, including `managedByConfigOnly` columns.
-	 * Columns you leave out still get their `value`.
-	 */
-	dangerouslyInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		tableName: TN,
-		value: DangerousInsertInput<S, VC, TN>,
-	): Promise<GenericId<TN>>;
-	/**
-	 * Convex's own insert, with every convex-verify rule skipped. Nothing is
-	 * filled in, so every required column must be passed. Triggers still run.
-	 */
+	/** Convex's own insert: every convex-verify rule skipped. Triggers still run. */
 	dangerouslyInsert<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		value: WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
-		options: DangerousWriteOptions,
+		options: SkipAllRulesOption,
 	): Promise<GenericId<TN>>;
-	/**
-	 * Patches exactly what you pass, including `frozen` and `managedByConfigOnly`
-	 * columns. A managed column you leave out is still written from its `value`.
-	 */
-	dangerouslyPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+	/** Inserts through every rule except the ones in `skip`. */
+	dangerouslyInsert<
+		TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+		const Skip extends readonly RuleName[],
+	>(
 		tableName: TN,
-		id: GenericId<NonUnion<TN>>,
-		value: DangerousPatchInput<S, VC, TN>,
-	): Promise<void>;
-	/**
-	 * Convex's own patch, with every convex-verify rule skipped: managed
-	 * columns such as `updatedAt` aren't rewritten. Triggers still run.
-	 */
+		value: InsertInput<S, VC, TN, Skip[number]>,
+		options: SkipRulesOption<Skip>,
+	): Promise<GenericId<TN>>;
+	/** Convex's own patch: every convex-verify rule skipped. Triggers still run. */
 	dangerouslyPatch<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
 		value: Partial<DocumentByName<DataModelForSchema<S>, TN>>,
-		options: DangerousWriteOptions,
+		options: SkipAllRulesOption,
 	): Promise<void>;
-	/**
-	 * Replaces with exactly what you pass, including `frozen` and
-	 * `managedByConfigOnly` columns. A frozen column you leave out keeps its
-	 * stored value; pass it as `undefined` to remove it.
-	 */
-	dangerouslyReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+	/** Patches through every rule except the ones in `skip`. */
+	dangerouslyPatch<
+		TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+		const Skip extends readonly RuleName[],
+	>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
-		value: DangerousReplaceInput<S, VC, TN>,
+		value: PatchInput<S, VC, TN, Skip[number]>,
+		options: SkipRulesOption<Skip>,
 	): Promise<void>;
 	/**
-	 * Convex's own replace, with every convex-verify rule skipped: every field
-	 * you leave out is removed, frozen ones included. Triggers still run.
+	 * Convex's own replace: every convex-verify rule skipped, so every field you
+	 * leave out is removed, locked ones included. Triggers still run.
 	 */
 	dangerouslyReplace<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
 		tableName: TN,
 		id: GenericId<NonUnion<TN>>,
 		value: WithOptionalSystemFields<DocumentByName<DataModelForSchema<S>, TN>>,
-		options: DangerousWriteOptions,
+		options: SkipAllRulesOption,
+	): Promise<void>;
+	/**
+	 * Replaces through every rule except the ones in `skip`. A locked column
+	 * you leave out keeps its stored value; with `lockAfterInsert` skipped, pass
+	 * it as `undefined` to remove it.
+	 */
+	dangerouslyReplace<
+		TN extends TableNamesInDataModel<DataModelForSchema<S>>,
+		const Skip extends readonly RuleName[],
+	>(
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: ReplaceInput<S, VC, TN, Skip[number]>,
+		options: SkipRulesOption<Skip>,
 	): Promise<void>;
 };
 
@@ -761,128 +685,95 @@ export type VerifiedCtx<Ctx, S extends SchemaDefinition<GenericSchema, boolean>,
 > & { db: VerifiedDatabaseWriter<S, VC> } & VerifiedEscapeHatches<S, VC>;
 
 // =============================================================================
-// Direct Verify Input Types
+// verify: checks without a write
 // =============================================================================
 
-export type VerifyInsertInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-	TData,
-> = {
-	ctx: MutationCtxForSchema<S>;
-	tableName: TN;
-	operation: 'insert';
-	schema: S;
-	patchId?: undefined;
-	data: TData;
-};
+/** A ctx that can read: a query's or a mutation's. */
+export type ReaderCtx<DM extends GenericDataModel> = { db: GenericDatabaseReader<DM> };
 
-export type VerifyPatchInput<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-	TData,
-> = {
-	ctx: MutationCtxForSchema<S>;
-	tableName: TN;
-	operation: 'patch';
-	patchId: GenericId<TN>;
-	schema: S;
-	data: TData;
-};
+/** A ctx dry runs accept: extensions need `auth` too. A query's or a mutation's. */
+export type DryRunCtx<DM extends GenericDataModel> = { auth: Auth; db: GenericDatabaseReader<DM> };
 
-export type ExtensionStyleVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>> = {
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyInsertInput<
-			S,
-			TN,
-			WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-		>,
-	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: VerifyPatchInput<
-			S,
-			TN,
-			Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>
-		>,
-	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
+/** A dry run's options: rules to leave out, as in the escape hatches. */
+export type DryRunOptions<Skip extends readonly RuleName[] = readonly RuleName[]> = {
+	skip?: Skip;
 };
 
 /**
- * `verify.columns`: applies the column rules to `data` without writing it.
- * The short form `(tableName, data)` is an insert without ctx, so it only
- * works when the values it needs are static.
+ * `verify.uniqueColumn` / `verify.uniqueRow`: checks only that rule, on exactly
+ * the values you pass, without writing. Extensions don't run, so pass values
+ * the way they're stored (normalized). With an id, it checks a patch of that
+ * row: the row doesn't conflict with itself.
  */
-export type ColumnsVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		tableName: TN,
-		data: InsertInput<S, VC, TN>,
-	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: ColumnsVerifyInput<S, TN, 'insert', InsertInput<S, VC, TN>>,
-	): Promise<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
-		input: ColumnsVerifyInput<S, TN, 'patch', PatchInput<S, VC, TN>>,
-	): Promise<Partial<WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>>>;
-};
-
-/** The object form of `verify.columns`. Column rules don't need `schema` or the patched id. */
-export type ColumnsVerifyInput<
+export type UniqueCheckFn<
 	S extends SchemaDefinition<GenericSchema, boolean>,
-	TN extends TableNamesInDataModel<DataModelForSchema<S>>,
-	Operation extends 'insert' | 'patch',
-	TData,
+	E extends UniqueColumnErrorData | UniqueRowErrorData,
 > = {
-	ctx: MutationCtxForSchema<S>;
-	tableName: TN;
-	operation: Operation;
-	data: TData;
-	schema?: S;
-	patchId?: GenericId<TN>;
+	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		ctx: ReaderCtx<DataModelForSchema<S>>,
+		tableName: TN,
+		data: Partial<DocFor<S, TN>>,
+	): Promise<CheckResult<E | IdTableMismatchErrorData>>;
+	<TN extends TableNamesInDataModel<DataModelForSchema<S>>>(
+		ctx: ReaderCtx<DataModelForSchema<S>>,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		data: Partial<DocFor<S, TN>>,
+	): Promise<CheckResult<E | IdTableMismatchErrorData>>;
 };
 
-export type UniqueVerifyFn<S extends SchemaDefinition<GenericSchema, boolean>> = {
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>, D extends Partial<
-		WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-	>>(
-		ctx: MutationCtxForSchema<S>,
+type DM_<S extends SchemaDefinition<GenericSchema, boolean>> = DataModelForSchema<S>;
+
+/**
+ * The dry runs: everything `ctx.db.insert` / `patch` / `replace` / `delete`
+ * would run, without writing. They return every error instead of throwing the
+ * first, and work in a query or a mutation.
+ */
+export type DryRunFns<S extends SchemaDefinition<GenericSchema, boolean>, VC> = {
+	/** Everything `ctx.db.insert` would run, without writing. */
+	dryRunInsert<
+		TN extends TableNamesInDataModel<DM_<S>>,
+		const Skip extends readonly RuleName[] = readonly [],
+	>(
+		ctx: DryRunCtx<DM_<S>>,
 		tableName: TN,
-		data: D,
-	): Promise<D>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>, D extends Partial<
-		WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-	>>(
-		ctx: MutationCtxForSchema<S>,
+		value: InsertInput<S, VC, TN, Skip[number]>,
+		options?: DryRunOptions<Skip>,
+	): Promise<DryRunResult<DocFor<S, TN>>>;
+	/** Everything `ctx.db.patch` would run, without writing. */
+	dryRunPatch<
+		TN extends TableNamesInDataModel<DM_<S>>,
+		const Skip extends readonly RuleName[] = readonly [],
+	>(
+		ctx: DryRunCtx<DM_<S>>,
 		tableName: TN,
-		patchId: GenericId<TN>,
-		data: D,
-	): Promise<D>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>, D extends Partial<
-		WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-	>>(
-		input: VerifyInsertInput<S, TN, D>,
-	): Promise<D>;
-	<TN extends TableNamesInDataModel<DataModelForSchema<S>>, D extends Partial<
-		WithoutSystemFields<DocumentByName<DataModelForSchema<S>, TN>>
-	>>(
-		input: VerifyPatchInput<S, TN, D>,
-	): Promise<D>;
+		id: GenericId<NonUnion<TN>>,
+		value: PatchInput<S, VC, TN, Skip[number]>,
+		options?: DryRunOptions<Skip>,
+	): Promise<DryRunResult<Partial<DocFor<S, TN>>>>;
+	/** Everything `ctx.db.replace` would run, without writing. */
+	dryRunReplace<
+		TN extends TableNamesInDataModel<DM_<S>>,
+		const Skip extends readonly RuleName[] = readonly [],
+	>(
+		ctx: DryRunCtx<DM_<S>>,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+		value: ReplaceInput<S, VC, TN, Skip[number]>,
+		options?: DryRunOptions<Skip>,
+	): Promise<DryRunResult<DocFor<S, TN>>>;
+	/** Whether `ctx.db.delete` would pass: no row points at this one through a link. */
+	dryRunDelete<TN extends TableNamesInDataModel<DM_<S>>>(
+		ctx: ReaderCtx<DM_<S>>,
+		tableName: TN,
+		id: GenericId<NonUnion<TN>>,
+	): Promise<CheckResult>;
 };
 
-export type BuiltinConfigKey = 'columns' | 'uniqueRow' | 'uniqueColumn';
+type HasKey<T, K extends PropertyKey> = K extends keyof T ? true : false;
 
-export type VerifyFnForKey<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-	K extends BuiltinConfigKey,
-> = K extends 'columns' ? ColumnsVerifyFn<S, VC> : UniqueVerifyFn<S>;
-
-export type VerifyRegistry<
-	S extends SchemaDefinition<GenericSchema, boolean>,
-	VC,
-> = Prettify<
-	{
-		[K in BuiltinConfigKey as HasKey<VC, K> extends true ? K : never]: VerifyFnForKey<S, VC, K>;
-	} & {
+export type VerifyRegistry<S extends SchemaDefinition<GenericSchema, boolean>, VC> = Prettify<
+	DryRunFns<S, VC> & {
 		/**
 		 * Lists rows that already break uniqueness on an index: every row whose
 		 * index values equal an older row's. Read-only, and paginated like
@@ -893,29 +784,18 @@ export type VerifyRegistry<
 		 * like `by_status` almost every row is reported.
 		 */
 		findViolations: FindViolationsFn<S>;
-	} & (HasKey<VC, 'links'> extends true
+	} & (HasKey<VC, 'uniqueColumn'> extends true
+			? { uniqueColumn: UniqueCheckFn<S, UniqueColumnErrorData> }
+			: {}) &
+		(HasKey<VC, 'uniqueRow'> extends true ? { uniqueRow: UniqueCheckFn<S, UniqueRowErrorData> } : {}) &
+		(VC extends { links: readonly unknown[] }
 			? {
 					/**
-					 * Lists copies that don't match the row they're copied from, for rows
-					 * written without convex-verify. Read-only, and paginated like
-					 * Convex's `.paginate()`, so call it once per Convex function.
-					 */
-					findStale: FindStaleFn<S, VC>;
-					/**
-					 * Lists rows whose link column points at a row that doesn't exist.
-					 * Read-only, and paginated like `findStale`.
+					 * Lists rows whose link column points at a row that doesn't exist,
+					 * for rows written without convex-verify. Read-only, and paginated
+					 * like Convex's `.paginate()`, so call it once per Convex function.
 					 */
 					findBrokenLinks: FindBrokenLinksFn<S, VC>;
-					/**
-					 * Rewrites one row's copies from the rows it links to. Made for
-					 * `migrateOne` of the Convex migrations component. It never applies
-					 * `onDelete`: a broken link is left as it is.
-					 */
-					repairCopies: RepairCopiesFn<S, VC>;
 				}
 			: {})
 >;
-
-export type ConfigRegistry<VC> = Prettify<{
-	[K in BuiltinConfigKey | 'links' as HasKey<VC, K> extends true ? K : never]: K extends keyof VC ? VC[K] : never;
-}>;

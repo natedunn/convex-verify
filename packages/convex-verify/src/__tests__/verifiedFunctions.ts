@@ -12,21 +12,23 @@ import {
 } from "convex/server";
 import { v } from "convex/values";
 
+import { createExtension } from "../core/plugin";
 import { verifyConfig } from "../core/verifyConfig";
 import schema from "./schema";
 
 type DataModel = DataModelFromSchemaDefinition<typeof schema>;
 const rawMutation = mutationGeneric as MutationBuilder<DataModel, "public">;
 
+// The extension writes updatedAt; callers can't.
+const setUpdatedAt = createExtension(schema, (input) =>
+	input.tableName === "posts" ? { ...input.data, updatedAt: 1 } : input.data,
+);
+
 export const { wrapDb } = verifyConfig(schema, {
-	columns: {
-		posts: {
-			status: { value: "draft" },
-			orgId: { frozen: true },
-			updatedAt: { value: () => 1, managedByConfigOnly: true },
-		},
-	},
+	protectFromCaller: { posts: ["updatedAt"] },
+	lockAfterInsert: { posts: ["orgId"] },
 	uniqueColumn: { users: ["by_email"] },
+	extensions: [setUpdatedAt],
 });
 
 /** The ctx once the db is wrapped. Triggers are typed with it, so trigger handlers get it too. */
@@ -42,7 +44,7 @@ triggers.register("posts", async (ctx, change) => {
 		authorId: post.authorId,
 		body: change.operation,
 	});
-	// A write made inside a trigger is checked as well: orgId is frozen.
+	// A write made inside a trigger is checked as well: orgId is locked.
 	if (change.operation === "update" && change.newDoc.title === "steal") {
 		await ctx.db.patch("posts", change.id, { orgId: "stolen" } as any);
 	}
@@ -77,7 +79,8 @@ export const changeOrgId = mutation({
 
 export const moveOrgOnPurpose = mutation({
 	args: { id: v.id("posts"), orgId: v.string() },
-	handler: (ctx, args) => ctx.dangerouslyPatch("posts", args.id, { orgId: args.orgId }),
+	handler: (ctx, args) =>
+		ctx.dangerouslyPatch("posts", args.id, { orgId: args.orgId }, { skip: ["lockAfterInsert"] }),
 });
 
 export const importPostSkippingAllRules = mutation({

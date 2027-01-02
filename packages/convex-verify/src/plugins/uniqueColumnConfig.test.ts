@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, it, expect } from "vitest";
 import { ConvexError } from "convex/values";
-import type { DataModelForSchema, UniqueColumnConfigData, UniqueColumnErrorData } from "../core/types";
+import type { UniqueColumnErrorData } from "../core/types";
 import { verifyConfig } from "../core/verifyConfig";
 import schema from "../__tests__/schema";
 import { modules } from "../__tests__/modules";
@@ -45,9 +45,7 @@ describe("uniqueColumnConfig", () => {
 					email: "bob@example.com",
 				});
 
-				expect(checked).toEqual({
-					email: "bob@example.com",
-				});
+				expect(checked).toEqual({ ok: true });
 			});
 		});
 
@@ -294,41 +292,29 @@ describe("uniqueColumnConfig", () => {
 		});
 	});
 
-	describe("returned verify and config", () => {
-		it("exposes verify.uniqueColumn and raw config.uniqueColumn", async () => {
+	describe("verify.uniqueColumn", () => {
+		it("checks without writing, returns every conflict, and takes a ctx that only reads", async () => {
 			const t = convexTest(schema, modules);
-
-			const uniqueColumn: UniqueColumnConfigData<DataModelForSchema<typeof schema>> = {
-				users: ["by_email"],
-			};
-
-			const { wrapDb, verify, config } = verifyConfig(schema, {
-				uniqueColumn,
+			const { wrapDb, verify } = verifyConfig(schema, {
+				uniqueColumn: { users: ["by_email", "by_username"] },
 			});
 
-			expect(config.uniqueColumn).toBe(uniqueColumn);
-
-			let userId: any;
 			await t.run(async (ctx) => {
-				userId = await wrapDb(ctx).db.insert("users", {
-					email: "alice@example.com",
-					username: "alice",
-				});
+				const userId = await wrapDb(ctx).db.insert("users", { email: "alice@example.com", username: "alice" });
+				// A query's ctx: only db reads.
+				const reader = { db: ctx.db };
 
-				const inserted = await verify.uniqueColumn(ctx, "users", {
-					email: "bob@example.com",
-					username: "bob",
+				expect(await verify.uniqueColumn(reader, "users", { email: "bob@example.com", username: "bob" })).toEqual({ ok: true });
+				expect(await verify.uniqueColumn(reader, "users", { email: "alice@example.com", username: "alice" })).toEqual({
+					ok: false,
+					errors: [
+						expect.objectContaining({ code: "UNIQUE_COLUMN_VERIFICATION_ERROR", column: "email", existingId: userId }),
+						expect.objectContaining({ code: "UNIQUE_COLUMN_VERIFICATION_ERROR", column: "username", existingId: userId }),
+					],
 				});
-
-				expect(inserted.email).toBe("bob@example.com");
-
-				const patched = await verify.uniqueColumn(ctx, "users", userId, {
-					username: "alice",
-				});
-
-				expect(patched).toEqual({
-					username: "alice",
-				});
+				// With an id: a patch of that row doesn't conflict with itself.
+				expect(await verify.uniqueColumn(reader, "users", userId, { username: "alice" })).toEqual({ ok: true });
+				expect(await ctx.db.query("users").collect()).toHaveLength(1);
 			});
 		});
 	});

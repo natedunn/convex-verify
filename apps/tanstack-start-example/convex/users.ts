@@ -9,7 +9,10 @@ export const createUser = mutation({
 		name: v.string(),
 	},
 	handler: async (ctx, args) => {
-		await verify.uniqueColumn(ctx, "users", args);
+		// ctx.db.insert checks uniqueColumn too; checking first returns the conflict
+		// instead of throwing, so the mutation decides what to do with it.
+		const check = await verify.uniqueColumn(ctx, "users", args);
+		if (!check.ok) throw new ConvexError(check.errors[0]!);
 
 		const id = await ctx.db.insert("users", args);
 		return ctx.db.get("users", id);

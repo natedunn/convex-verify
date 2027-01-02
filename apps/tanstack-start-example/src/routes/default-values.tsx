@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useMutation, useQuery } from "convex/react";
+import { useConvex, useMutation, useQuery } from "convex/react";
 import { useState } from "react";
 import { api } from "../../convex/_generated/api";
 
@@ -17,7 +17,7 @@ export const Route = createFileRoute("/default-values")({
 function DefaultValuesPage() {
   const profiles = (useQuery(api.featureDemos.listDefaultProfiles, {}) ?? []) as DefaultProfile[];
   const createProfile = useMutation(api.featureDemos.createDefaultProfile);
-  const previewProfile = useMutation(api.featureDemos.previewDefaultProfile);
+  const convex = useConvex();
 
   const [label, setLabel] = useState("");
   const [preview, setPreview] = useState<DefaultProfile | null>(null);
@@ -29,7 +29,7 @@ function DefaultValuesPage() {
     setError(null);
 
     try {
-      const result = (await previewProfile({ label })) as DefaultProfile;
+      const result = (await convex.query(api.featureDemos.previewDefaultProfile, { label })) as DefaultProfile;
       setPreview(result);
     } catch (previewError) {
       setError(previewError instanceof Error ? previewError.message : "Preview failed");
@@ -57,12 +57,13 @@ function DefaultValuesPage() {
   return (
     <>
       <section className="card">
-        <h2>columns: value</h2>
+        <h2>extensions: the one place that writes</h2>
         <p className="muted">
-          This table only accepts <code>label</code> from the form. The mutation omits{" "}
-          <code>status</code> and <code>createdAt</code>, so the page proves their values are being
-          filled inside <code>verifyConfig</code>. <code>createdAt</code> is{" "}
-          <code>managedByConfigOnly</code>: a caller couldn't pass it even if it tried.
+          This table only accepts <code>label</code> from the form. <code>status</code> and{" "}
+          <code>createdAt</code> are in <code>protectFromCaller</code>, so a caller can't pass them,
+          and the <code>stampNewRows</code> extension writes them. <code>createdAt</code> is in{" "}
+          <code>lockAfterInsert</code> too: nobody changes it after. The preview is a query that
+          calls <code>verify.dryRunInsert</code>, which runs everything without writing.
         </p>
       </section>
 

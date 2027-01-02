@@ -48,11 +48,11 @@ Then change every file's `mutation` / `internalMutation` import from `./_generat
 | --- | --- |
 | `ctx.db.patch(id, data)` | `ctx.db.patch("posts", id, data)`: the id-only forms are refused |
 | `ctx.db.replace(id, doc)` / `ctx.db.delete(id)` | `ctx.db.replace("posts", id, doc)` / `ctx.db.delete("posts", id)` |
-| a helper function that takes `db` | takes `ctx: MutationCtx` from `./functions`: value functions read `ctx.auth`, and the escape hatches live on `ctx` |
+| a helper function that takes `db` | takes `ctx: MutationCtx` from `./functions`: the escape hatches live on `ctx` |
 
 A patch, replace or delete also checks that the id belongs to the named table.
 
-Without convex-helpers, call `const verified = wrapDb(ctx)` at the top of each mutation handler and write through `verified.db` instead.
+Without convex-helpers, keep Convex's `mutation` from `./_generated/server`, and call `const verified = wrapDb(ctx)` at the top of each handler, then write through `verified.db`. The `rg` check and the ESLint rule below assume `./functions`, so skip them in that setup, and check instead that every mutation handler calls `wrapDb`. There's no unwrapped `db` on a verified ctx: a write that must skip the rules uses `{ skipAllRules: true }`.
 
 Run the typecheck and the tests. Nothing should behave differently yet.
 
@@ -126,53 +126,35 @@ Add one rule, run the typecheck, fix what it reports, run the tests, then move o
 3. **Ask the user how to resolve the duplicates.** You could merge them, rename one, or archive one. Don't delete user data on your own.
 4. **If you add a normalizing extension** (lowercase, trim), normalize the existing rows first, in a migration. Otherwise `A@x.com` stored before the extension and a new `a@x.com` won't be seen as the same value. `findViolations` compares stored values, so run it after that migration.
 
-### `value`
+### Columns the server writes: an extension + `protectFromCaller`
 
-`value` only fills new inserts. It never backfills existing documents.
+convex-verify never fills a value on its own. A column the server writes (`updatedAt`, the signed-in author, a default status) is written by an extension, and listed in `protectFromCaller` so callers can't pass it.
 
-- **The column is already in the schema and every document has it:** add the `value`. Callers may now leave the column out.
-- **The column is new, or old documents lack it:** the schema validator decides. Add it as `v.optional(...)`, backfill the old documents, then make it required. The Convex migration tools ([`@convex-dev/migrations`](https://www.convex.dev/components/migrations)) do this in batches. If the column is `frozen` or `managedByConfigOnly`, write the backfill with `ctx.dangerouslyPatch`, since `ctx.db.patch` refuses those columns. `ctx.dangerouslyPatch` still rewrites managed columns you leave out, such as `updatedAt`: pass the stored value (`updatedAt: doc.updatedAt`) to keep each row's history. To write exactly the backfilled column and nothing else, pass `{ skipAllRules: true }` as the last argument.
+1. **Write the extension first,** with no rule yet. Existing callers still pass the column; the extension overwrites it, so check that what it writes is what they meant.
+2. **Add the column to `protectFromCaller`.** TypeScript lists every call site that passes it, including objects forwarded whole, as `not assignable to type 'ProtectedColumnBlocked'`. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `ctx.dangerouslyInsert(..., { skip: ["protectFromCaller", "extensions"] })`.
+3. **Existing documents keep their values.** An extension only runs on new writes: an `updatedAt` extension rewrites the column on each document's next write.
 
-### `managedByConfigOnly`
+An extension never backfills. If old documents lack the column, the schema validator decides: add it as `v.optional(...)`, backfill the old documents with the [migrations component](https://www.convex.dev/components/migrations), then make it required. A migration that skips the rules (see [SKILL.md](../SKILL.md#migrations)) writes exactly what it returns.
 
-TypeScript lists every call site that passes the column, including objects forwarded whole, as `not assignable to type 'ManagedColumnBlocked'`. Remove the column from those calls, and from the mutation's `args` if it came from the client. If a one-off path has to keep setting it (an import that preserves timestamps, for example), switch that path to `ctx.dangerouslyInsert` or `ctx.dangerouslyPatch`.
+### `lockAfterInsert`
 
-Existing documents keep their values. A managed column that isn't frozen, such as `updatedAt`, is rewritten on the document's next patch.
+TypeScript lists every patch and replace that passes the column, including objects forwarded whole (`ctx.db.patch("posts", id, args)`), as `not assignable to type 'LockedColumnBlocked'`. It can't see a literal `{ orgId: undefined }` on a patch, which the runtime still refuses. Decide for each one:
 
-### `frozen`
+- **A product feature changes the column:** the column isn't really locked. Ask the user before locking it.
+- **An admin or migration path changes it on purpose:** use `ctx.dangerouslyPatch(..., { skip: ["lockAfterInsert"] })`.
+- **The value is just passed along unchanged** (a form that sends the whole object, for example): stop sending the column. Passing it is refused, even when it's equal to the stored value.
 
-TypeScript lists every patch that passes the column, including objects forwarded whole (`ctx.db.patch("posts", id, args)`), as `not assignable to type 'FrozenColumnBlocked'`. It can't see a literal `{ orgId: undefined }`, which the runtime still refuses. Decide for each one:
-
-- **A product feature changes the column:** the column isn't really frozen. Ask the user before freezing it.
-- **An admin or migration path changes it on purpose:** use `ctx.dangerouslyPatch`.
-- **The value is just passed along unchanged** (a form that sends the whole object, for example): stop sending the column. Passing it is refused, even when it's equal to the stored value or `undefined`.
+Also check your extensions: one that sets the column on a patch, or changes it on a replace, is refused too. Set it only when `input.operation === "insert"`.
 
 ### `links`
 
-Look for the code a link replaces: a mutation that deletes a row and then loops over its dependents, a rename that patches copies in other tables, a trigger that does either, or a `v.id("...")` column whose target can be deleted while rows still point at it.
+Look for `v.id("...")` columns, and for the mutations that delete the rows they point at. Ask the user which columns should be links: not every `v.id` column should, and a link refuses deletes.
 
-1. **Prepare the schema and deploy.** The link column needs an index that starts with it. Add new copy columns as `v.optional(...)`, since existing rows don't have them. If `onDelete` is `{ set: ... }`, the link column has to be optional too.
-2. **Ask the user what a delete should do** for each link: delete the dependents, refuse the delete, or keep them without the link. `"cascade"` deletes user data that the app may have kept until now.
-3. **Add the link, and delete the code it replaces,** triggers included.
-4. **Fill the copies of the existing rows** with the [migrations component](https://www.convex.dev/components/migrations):
-
-   ```ts
-   // convex/migrations.ts
-   import { Migrations } from "@convex-dev/migrations";
-   import { components } from "./_generated/api";
-   import type { DataModel } from "./_generated/dataModel";
-   import { verify } from "./verify";
-
-   export const migrations = new Migrations<DataModel>(components.migrations);
-
-   export const fillPostCopies = migrations.define({
-   	table: "posts",
-   	migrateOne: (ctx, post) => verify.repairCopies(ctx, "posts", post),
-   });
-   ```
-
-   `repairCopies` writes only the copy columns, so `updatedAt` doesn't move. It never deletes anything.
-5. **Find links that are already broken** with `verify.findBrokenLinks(ctx, "posts", paginationOpts)`, and ask the user what to do with those rows. `repairCopies` skips them. `verify.findStale` takes the same arguments and lists copies that don't match. Both return Convex's pagination result, so call one once per function and page until `isDone`, like `findViolations` above. Keep them in an `internalQuery`.
+1. **Prepare the schema and deploy.** The link column needs an index that starts with it.
+2. **Leave out rows meant to outlive what they point at** (history, logs). A link refuses deleting a row while rows point at it, so those columns stay unlinked.
+3. **Make each delete path clean up first,** before you add the link, or deletes that work today start failing. Search for `ctx.db.delete("posts"` and route each one through one helper that deletes or relinks the dependents, then the row. Cleanup a trigger does after the delete is too late: the link already refused it. Move it into the helper.
+4. **Add the link.** The tests now catch a delete path that forgot (`LINK_DELETE_BLOCKED`).
+5. **Find links that are already broken** with `verify.findBrokenLinks(ctx, "comments", paginationOpts)` in an `internalQuery`, and ask the user what to do with the rows it lists. It returns Convex's pagination result, so call it once per function and page until `isDone`, like `findViolations` above. It never changes anything.
 
 ## 4. Lock it in
 

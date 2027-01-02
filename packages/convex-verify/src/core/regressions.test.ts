@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { modules } from "../__tests__/modules";
 import schema from "../__tests__/schema";
+import { createExtension } from "./plugin";
 import { verifyConfig } from "./verifyConfig";
 
 describe("uniqueColumn", () => {
@@ -69,17 +70,16 @@ describe("uniqueColumn", () => {
 });
 
 describe("uniqueColumn (review fixes)", () => {
-	it("rejects a compound index at runtime, pointing to uniqueRow", async () => {
-		const t = convexTest(schema, modules);
-		const { wrapDb } = verifyConfig(schema, {
-			uniqueColumn: { teams: ["by_org_name"] } as any,
-		});
+	it("rejects a compound index in uniqueColumn when the config is built, pointing to uniqueRow", () => {
+		expect(() => verifyConfig(schema, { uniqueColumn: { teams: ["by_org_name"] } as any })).toThrow(
+			/uniqueRow/,
+		);
+	});
 
-		await t.run(async (ctx) => {
-			const error = await wrapDb(ctx).db.insert("teams", { orgId: "org1", name: "a" }).catch((e) => e);
-			expect(error?.data?.code).toBe("UNIQUE_COLUMN_VERIFICATION_ERROR");
-			expect(error?.data?.message).toMatch(/uniqueRow/);
-		});
+	it("rejects a one-field index in uniqueRow when the config is built, pointing to uniqueColumn", () => {
+		expect(() => verifyConfig(schema, { uniqueRow: { users: ["by_email"] } as any })).toThrow(
+			/uniqueColumn/,
+		);
 	});
 
 	it("enforces an index on a nested field", async () => {
@@ -188,7 +188,7 @@ describe("uniqueRow", () => {
 		});
 	});
 
-	it("reports a wrong-table id from a direct verifier call as a verification error", async () => {
+	it("reports a wrong-table id from a direct check as an error in the result", async () => {
 		const t = convexTest(schema, modules);
 		const { verify } = verifyConfig(schema, {
 			uniqueRow: { teams: ["by_org_name"] },
@@ -196,10 +196,13 @@ describe("uniqueRow", () => {
 
 		await t.run(async (ctx) => {
 			const userId = await ctx.db.insert("users", { email: "a@x.com", username: "a" });
-			const error = await verify
-				.uniqueRow(ctx, "teams", userId as unknown as GenericId<"teams">, { name: "x" })
-				.catch((e) => e);
-			expect(error?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+			const result = await verify.uniqueRow(ctx, "teams", userId as unknown as GenericId<"teams">, {
+				name: "x",
+			});
+			expect(result).toEqual({
+				ok: false,
+				errors: [expect.objectContaining({ code: "ID_TABLE_MISMATCH_ERROR", tableName: "teams" })],
+			});
 		});
 	});
 
@@ -267,26 +270,6 @@ describe("uniqueRow", () => {
 	});
 });
 
-describe("columns", () => {
-	it("uses a value when the caller passes undefined explicitly", async () => {
-		const t = convexTest(schema, modules);
-		const { wrapDb } = verifyConfig(schema, {
-			columns: { posts: { status: { value: "draft" } } },
-		});
-
-		await t.run(async (ctx) => {
-			const maybeStatus: string | undefined = undefined;
-			const id = await wrapDb(ctx).db.insert("posts", {
-				title: "t",
-				slug: "s",
-				authorId: "a",
-				status: maybeStatus,
-			});
-			expect((await ctx.db.get("posts", id))?.status).toBe("draft");
-		});
-	});
-});
-
 describe("patch", () => {
 	it("refuses an id that belongs to a different table", async () => {
 		const t = convexTest(schema, modules);
@@ -298,9 +281,9 @@ describe("patch", () => {
 
 			const patchError = await wrapDb(ctx).db.patch("users", wrongId, { status: "x" }).catch((e) => e);
 			expect(patchError?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
-			const dangerousError = await wrapDb(ctx).dangerouslyPatch("users", wrongId, { status: "x" }).catch(
-				(e) => e,
-			);
+			const dangerousError = await wrapDb(ctx)
+				.dangerouslyPatch("users", wrongId, { status: "x" }, { skip: ["extensions"] })
+				.catch((e) => e);
 			expect(dangerousError?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
 			expect((await ctx.db.get("posts", postId))?.status).toBeUndefined();
 		});
@@ -308,21 +291,26 @@ describe("patch", () => {
 });
 
 describe("value shapes", () => {
-	it("writes object, record, array and v.any() values", async () => {
+	it("passes object, record, array and v.any() values through an extension", async () => {
 		const t = convexTest(schema, modules);
 		const { wrapDb } = verifyConfig(schema, {
-			columns: {
-				settings: {
-					meta: { value: { role: "member", level: 1 } },
-					limits: { value: { seats: 5 } },
-					labels: { value: ["new"] },
-					extra: { value: { anything: [1, "two"] } },
-				},
-			},
+			extensions: [
+				createExtension(schema, (input) =>
+					input.tableName === "settings" && input.operation === "insert"
+						? { ...input.data, labels: [...input.data.labels, "new"] }
+						: input.data,
+				),
+			],
 		});
 
 		await t.run(async (ctx) => {
-			const id = await wrapDb(ctx).db.insert("settings", { title: "Settings" });
+			const id = await wrapDb(ctx).db.insert("settings", {
+				title: "Settings",
+				meta: { role: "member", level: 1 },
+				limits: { seats: 5 },
+				labels: [],
+				extra: { anything: [1, "two"] },
+			});
 			expect(await ctx.db.get("settings", id)).toMatchObject({
 				meta: { role: "member", level: 1 },
 				limits: { seats: 5 },
@@ -351,15 +339,13 @@ describe("patch of a missing document", () => {
 });
 
 describe("direct uniqueness calls", () => {
-	it("refuse an empty patch id", async () => {
+	it("report an empty patch id as an error in the result", async () => {
 		const t = convexTest(schema, modules);
 		const { verify } = verifyConfig(schema, { uniqueColumn: { users: ["by_email"] } });
 
 		await t.run(async (ctx) => {
-			const error = await verify
-				.uniqueColumn(ctx, "users", "" as GenericId<"users">, { email: "a@x.com" })
-				.catch((e) => e);
-			expect(error?.data?.code).toBe("ID_TABLE_MISMATCH_ERROR");
+			const result = await verify.uniqueColumn(ctx, "users", "" as GenericId<"users">, { email: "a@x.com" });
+			expect(result).toEqual({ ok: false, errors: [expect.objectContaining({ code: "ID_TABLE_MISMATCH_ERROR" })] });
 		});
 	});
 });

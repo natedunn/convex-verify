@@ -15,7 +15,7 @@ describe("schema-aware extensions", () => {
 	it("narrows data from tableName and operation", async () => {
 		const t = convexTest(schema, modules);
 
-		const normalizeEmail = createExtension<typeof schema>((input) => {
+		const normalizeEmail = createExtension(schema, (input) => {
 			if (input.tableName !== "users") {
 				return input.data;
 			}
@@ -62,7 +62,7 @@ describe("schema-aware extensions", () => {
 	it("supports typed direct verify calls when needed", async () => {
 		const t = convexTest(schema, modules);
 
-		const normalizeEmail = createExtension<typeof schema>((input) => {
+		const normalizeEmail = createExtension(schema, (input) => {
 			if (input.tableName !== "users") {
 				return input.data;
 			}
@@ -104,6 +104,7 @@ describe("schema-aware extensions", () => {
 				tableName: "users",
 				operation: "patch",
 				patchId: "user-id" as GenericId<"users">,
+				getStoredDocument: async () => ({ _id: "user-id" as GenericId<"users">, _creationTime: 0, email: "a@x.com", username: "a" }),
 				schema,
 				data: {
 					email: " BOB@EXAMPLE.COM ",
@@ -162,7 +163,7 @@ function assertSchemaAwareExtensionTypes(
 	>,
 	userId: GenericId<"users">,
 ) {
-	const normalizeEmail = createExtension<typeof schema>((input) => {
+	const normalizeEmail = createExtension(schema, (input) => {
 		if (input.tableName !== "users") {
 			return input.data;
 		}
@@ -202,6 +203,7 @@ function assertSchemaAwareExtensionTypes(
 		tableName: "users",
 		operation: "patch",
 		patchId: userId,
+		getStoredDocument: async () => ({ _id: userId, _creationTime: 0, email: "a@x.com", username: "a" }),
 		schema,
 		data: {
 			email: "bob@example.com",
@@ -237,6 +239,7 @@ function assertSchemaAwareExtensionTypes(
 		tableName: "users",
 		operation: "patch",
 		patchId: userId,
+		getStoredDocument: async () => ({ _id: userId, _creationTime: 0, email: "a@x.com", username: "a" }),
 		schema,
 		data: {
 			// @ts-expect-error wrong patch field

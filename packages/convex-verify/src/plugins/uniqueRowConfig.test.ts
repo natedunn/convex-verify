@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, it, expect } from "vitest";
 import { ConvexError } from "convex/values";
-import type { DataModelForSchema, UniqueRowConfigData, UniqueRowErrorData } from "../core/types";
+import type { UniqueRowErrorData } from "../core/types";
 import { verifyConfig } from "../core/verifyConfig";
 import schema from "../__tests__/schema";
 import { modules } from "../__tests__/modules";
@@ -78,7 +78,7 @@ describe("uniqueRowConfig", () => {
 						slug: "my-post",
 						authorId: "author123",
 					})
-				).rejects.toThrowError(/existing row/);
+				).rejects.toThrowError(/already has a row/);
 			});
 		});
 
@@ -106,7 +106,7 @@ describe("uniqueRowConfig", () => {
 						slug: "",
 						authorId: "author123",
 					})
-				).rejects.toThrowError(/existing row/);
+				).rejects.toThrowError(/already has a row/);
 			});
 		});
 
@@ -217,7 +217,7 @@ describe("uniqueRowConfig", () => {
 			await t.run(async (ctx) => {
 				await expect(
 					wrapDb(ctx).db.patch("posts", firstPostId, { slug: "second-post" })
-				).rejects.toThrowError(/already exists/);
+				).rejects.toThrowError(/already has a row/);
 			});
 		});
 
@@ -320,43 +320,27 @@ describe("uniqueRowConfig", () => {
 		});
 	});
 
-	describe("returned verify and config", () => {
-		it("exposes verify.uniqueRow and raw config.uniqueRow", async () => {
+	describe("verify.uniqueRow", () => {
+		it("checks without writing, and a patch of the row doesn't conflict with itself", async () => {
 			const t = convexTest(schema, modules);
+			const { wrapDb, verify } = verifyConfig(schema, { uniqueRow: { posts: ["by_author_slug"] } });
 
-			const uniqueRow: UniqueRowConfigData<DataModelForSchema<typeof schema>> = {
-				posts: ["by_author_slug"],
-			};
-
-			const { wrapDb, verify, config } = verifyConfig(schema, {
-				uniqueRow,
-			});
-
-			expect(config.uniqueRow).toBe(uniqueRow);
-
-			let postId: any;
 			await t.run(async (ctx) => {
-				postId = await wrapDb(ctx).db.insert("posts", {
-					title: "Original",
-					slug: "original",
-					authorId: "author123",
-				});
+				const postId = await wrapDb(ctx).db.insert("posts", { title: "Original", slug: "original", authorId: "author123" });
+				const reader = { db: ctx.db };
 
-				const inserted = await verify.uniqueRow(ctx, "posts", {
-					title: "Second",
-					slug: "second",
-					authorId: "author123",
+				expect(await verify.uniqueRow(reader, "posts", { slug: "second", authorId: "author123" })).toEqual({ ok: true });
+				expect(await verify.uniqueRow(reader, "posts", { slug: "original", authorId: "author123" })).toEqual({
+					ok: false,
+					errors: [
+						expect.objectContaining({
+							code: "UNIQUE_ROW_VERIFICATION_ERROR",
+							columns: ["authorId", "slug"],
+							existingId: postId,
+						}),
+					],
 				});
-
-				expect(inserted.slug).toBe("second");
-
-				const patched = await verify.uniqueRow(ctx, "posts", postId, {
-					title: "Updated",
-				});
-
-				expect(patched).toEqual({
-					title: "Updated",
-				});
+				expect(await verify.uniqueRow(reader, "posts", postId, { slug: "original" })).toEqual({ ok: true });
 			});
 		});
 	});
