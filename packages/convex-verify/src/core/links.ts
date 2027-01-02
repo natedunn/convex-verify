@@ -18,7 +18,12 @@ type Data = Record<string, unknown>;
 type LinkReader = {
 	get(table: string, id: string): Promise<Row | null>;
 	query(table: string): any;
+	normalizeId(table: string, id: string): unknown;
 };
+
+/** Whether `target` is an id of `table` for a row that exists. An id from another table, or not an id, is missing. */
+export const targetExists = async (db: LinkReader, table: string, target: unknown) =>
+	typeof target === 'string' && db.normalizeId(table, target) !== null && !!(await db.get(table, target));
 
 type LinkConfig = {
 	from: string;
@@ -127,8 +132,9 @@ export const buildLinks = (
 			if (write.operation === 'patch' && !(link.linkColumn in data)) continue;
 			const target = data[link.linkColumn];
 			if (isEmpty(target)) continue;
-			if (write.operation !== 'insert' && target === write.id) continue; // links to itself
-			if (!(await db.get(link.from, target as string))) {
+			// A row that links to itself, in a link from its own table.
+			if (write.operation !== 'insert' && link.from === tableName && target === write.id) continue;
+			if (!(await targetExists(db, link.from, target))) {
 				errors.push({
 					code: 'LINK_TARGET_MISSING',
 					message: `${tableName}.${link.linkColumn} points at a row in ${link.from} that doesn't exist (${target}).`,

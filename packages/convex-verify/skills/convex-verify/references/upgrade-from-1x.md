@@ -160,13 +160,14 @@ Go through each item and fix or confirm it.
 ## 6. Verify
 
 ```bash
-rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeys|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|onFail|OnFail|convex-verify/(plugins|transforms|configs)" convex/ src/
+rg -n "defaultValues|DefaultValues|protectedColumns|ProtectedColumns|ProtectedKeysForTable|OptionalKeysForTable|stripProtectedPatchColumns|ValidatePlugin|runValidatePlugins|ValidateContext|Config\(schema|plugins:|editableColumn|requiredColumn|identifiers|IndexConfigBaseOptions|UniqueColumnConfigOptions|onFail|OnFail|convex-verify/(plugins|transforms|configs)" convex/ src/
 rg -n "\b(insert|patch|replace|dangerously(Insert|Patch|Replace))\(ctx" convex/ src/
 rg -n "(mutation|internalMutation|MutationCtx).*_generated/server" convex/
 ```
 
-The first two should return nothing, and the third only `convex/functions.ts`. They cover the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData`, `ProtectedKeysForTable` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, `onFail` with `OnFailArgs` and `OnFailCallback`, the `insert(ctx, ...)` helper calls, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
+The first two should return nothing, and the third only `convex/functions.ts`. They cover the removed exports: the `defaultValues` / `protectedColumns` types (`DefaultValuesConfigData` and the rest), `stripProtectedPatchColumns`, `identifiers` with its `IndexConfigBaseOptions` and `UniqueColumnConfigOptions` types, `onFail` with `OnFailArgs` and `OnFailCallback`, the `insert(ctx, ...)` helper calls, and 1.0's `createValidatePlugin`, `isValidatePlugin`, `runValidatePlugins` and `ValidateContext`. Then:
 
+- [ ] **`ProtectedKeysForTable` still exists, but means something else.** In 1.x it was the `protectedColumns` keys; in 3.x it's the `protectFromCaller` keys, and 1.x's meaning is now `LockedKeysForTable`. Every hit of it from the first search is code to change: it compiles either way, and refers to the wrong rule.
 - [ ] The typecheck passes with no casts added to `ctx.db` arguments.
 - [ ] The tests pass. Add one per rule if there were none, as in [new-project.md](new-project.md#test-it).
 - [ ] The step 5 items are resolved, and `verify.findViolations` found no duplicates on any unique index, or the user decided what to do with them.

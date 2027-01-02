@@ -102,16 +102,46 @@ const loadStored = async (db: Reader, tableName: string, id: string): Promise<Da
 	return stored;
 };
 
+const OPTIONS = ['protectFromCaller', 'lockAfterInsert', 'uniqueRow', 'uniqueColumn', 'extensions', 'links'];
+
+type FieldsValidator = { kind: string; fields?: Record<string, unknown>; members?: FieldsValidator[] };
+
+/** A table's columns, from its validator: every member's in a union. `null` when any column goes (`v.any()`). */
+const columnsOf = (validator: FieldsValidator | undefined): Set<string> | null => {
+	if (validator?.kind === 'object') return new Set(Object.keys(validator.fields ?? {}));
+	if (validator?.kind === 'union') {
+		const columns = new Set<string>();
+		for (const member of validator.members ?? []) {
+			const found = columnsOf(member);
+			if (!found) return null;
+			for (const column of found) columns.add(column);
+		}
+		return columns;
+	}
+	return null;
+};
+
 const checkConfig = (schema: SchemaDefinition<GenericSchema, boolean>, configs: Record<string, unknown>) => {
 	if ('columns' in configs) {
 		throw new Error(
 			'convex-verify: "columns" was removed in 3.0. Use protectFromCaller and lockAfterInsert (table → list of columns), and an extension to write values.',
 		);
 	}
+	for (const key of Object.keys(configs)) {
+		if (!OPTIONS.includes(key)) {
+			throw new Error(`convex-verify: "${key}" isn't an option. The options are ${OPTIONS.join(', ')}.`);
+		}
+	}
 	for (const rule of ['protectFromCaller', 'lockAfterInsert'] as const) {
-		for (const tableName of Object.keys((configs[rule] as ColumnList | undefined) ?? {})) {
+		for (const [tableName, columns] of Object.entries((configs[rule] as ColumnList | undefined) ?? {})) {
 			if (!(tableName in schema.tables)) {
 				throw new Error(`convex-verify: ${rule}: "${tableName}" isn't a table in the schema.`);
+			}
+			const known = columnsOf((schema.tables[tableName] as { validator?: FieldsValidator }).validator);
+			for (const column of columns ?? []) {
+				if (known && !known.has(column)) {
+					throw new Error(`convex-verify: ${rule}: "${column}" isn't a column of "${tableName}".`);
+				}
 			}
 		}
 	}
@@ -173,10 +203,12 @@ export const verifyConfig = <
 
 		report(checkCallerColumns(columnLists, tableName, callerData, write.operation, skip));
 
+		// A copy: an extension that changes its data in place must not change
+		// the caller's, which the rules after extensions compare against.
 		let data =
 			write.operation === 'replace'
-				? carryLockedColumns(columnLists.lockAfterInsert, tableName, callerData, write.current, skip)
-				: callerData;
+				? carryLockedColumns(columnLists, tableName, callerData, write.current, skip)
+				: { ...callerData };
 
 		if (extensions.length > 0 && !skip.has('extensions')) {
 			// Read once, on the first call, and shared by every extension. They
@@ -255,7 +287,14 @@ export const verifyConfig = <
 	// ─── verify: checks without a write ──────────────────────────────────────
 
 	const dryRunSkip = (method: string, options: unknown) => {
-		const skip = (options as { skip?: unknown } | undefined)?.skip;
+		if (options === undefined) return new Set<RuleName>();
+		const unknown = Object.keys(options as object).filter((key) => key !== 'skip');
+		if (unknown.length > 0) {
+			throw new Error(
+				`convex-verify: ${method}: "${unknown[0]}" isn't an option. A dry run takes { skip: [...] } with the rules to skip, or no options.`,
+			);
+		}
+		const skip = (options as { skip?: unknown }).skip;
 		return skip === undefined ? new Set<RuleName>() : (parseSkip(method, { skip }, true) as Set<RuleName>);
 	};
 
@@ -363,8 +402,13 @@ export const verifyConfig = <
 			);
 		},
 		async dryRunDelete(ctx: { db: Reader }, tableName: string, id: string) {
-			return withIdCheck(ctx.db, tableName, id, async () =>
-				result(undefined, await deleteErrors(ctx.db, tableName, id)),
+			// A real delete of a missing row fails, so the dry run checks it first.
+			return withIdCheck(
+				ctx.db,
+				tableName,
+				id,
+				async () => result(undefined, await deleteErrors(ctx.db, tableName, id)),
+				true,
 			);
 		},
 		...(uniqueColumn ? { uniqueColumn: directCheck(uniqueColumn) } : {}),

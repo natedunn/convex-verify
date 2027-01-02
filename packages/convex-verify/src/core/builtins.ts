@@ -100,26 +100,44 @@ export const checkCallerColumns = (
 	return errors;
 };
 
+/** A deep copy of a Convex value, so changing the copy can't change the original. */
+export const copyConvexValue = (value: unknown): unknown => {
+	if (Array.isArray(value)) return value.map(copyConvexValue);
+	if (value instanceof ArrayBuffer) return value.slice(0);
+	if (value !== null && typeof value === 'object') {
+		return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copyConvexValue(item)]));
+	}
+	return value;
+};
+
 /**
  * Replace only: a locked column the caller left out keeps its stored value,
- * so extensions see the whole document. With `lockAfterInsert` skipped, a key
- * given as `undefined` removes the column on purpose.
+ * so extensions see the whole document. The value is a copy: the rules
+ * compare what extensions return with the stored row, so an extension that
+ * changes a nested value in place must not change the stored row too.
+ *
+ * With `lockAfterInsert` skipped, a key given as `undefined` removes the
+ * column on purpose, unless the column is also protected and
+ * `protectFromCaller` isn't skipped: a column in both lists needs both
+ * skipped to change.
  */
 export const carryLockedColumns = (
-	lockAfterInsert: ColumnList,
+	rules: { protectFromCaller: ColumnList; lockAfterInsert: ColumnList },
 	tableName: string,
 	data: Record<string, unknown>,
 	current: Record<string, unknown>,
 	skip: ReadonlySet<string>,
 ): Record<string, unknown> => {
 	const result = { ...data };
-	for (const column of lockAfterInsert[tableName] ?? []) {
+	const stillProtected = skip.has('protectFromCaller') ? [] : (rules.protectFromCaller[tableName] ?? []);
+	for (const column of rules.lockAfterInsert[tableName] ?? []) {
 		if (result[column] !== undefined) continue;
-		const removeOnPurpose = skip.has('lockAfterInsert') && column in result;
+		const removeOnPurpose =
+			skip.has('lockAfterInsert') && column in result && !stillProtected.includes(column);
 		if (removeOnPurpose || !(column in current)) {
 			delete result[column];
 		} else {
-			result[column] = current[column];
+			result[column] = copyConvexValue(current[column]);
 		}
 	}
 	return result;
@@ -144,6 +162,9 @@ export const checkLockedAfterExtensions = (
 			if (column in data && !(column in callerData)) {
 				errors.push(lockedError(tableName, column, 'patch', 'extension'));
 			}
+		} else if (callerData[column] !== undefined) {
+			// The caller passed it: already refused as the caller's, not an extension's.
+			continue;
 		} else if (!sameConvexValue(write.current[column], data[column])) {
 			errors.push(lockedError(tableName, column, 'replace', 'extension'));
 		}
@@ -230,7 +251,8 @@ export const sameConvexValue = (a: unknown, b: unknown): boolean => {
 	if (Object.is(a, b)) {
 		return true;
 	}
-	if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
+	if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
+		if (!(a instanceof ArrayBuffer && b instanceof ArrayBuffer)) return false;
 		if (a.byteLength !== b.byteLength) return false;
 		const x = new Uint8Array(a);
 		const y = new Uint8Array(b);

@@ -109,6 +109,7 @@ Don't fix any of these with a cast.
 - [ ] **A protected column that isn't locked is removed by a replace** unless an extension writes it. 2.x rewrote a managed column from its `value`.
 - [ ] **A plain `value` applied to inserts and replaces only.** If the new extension fills a default on every operation, it now overwrites patches too: check `input.operation`.
 - [ ] **A wrong index shape in `uniqueColumn` / `uniqueRow` throws when `verifyConfig` runs,** not on the first write. Untyped configs that loaded before may now fail at module load.
+- [ ] **An unknown option, or an unknown column in `protectFromCaller` / `lockAfterInsert`, throws when `verifyConfig` runs.** 2.x ignored them at runtime, so an untyped config with a typo now fails at module load.
 - [ ] **A link that was `"allow"`** now refuses deletes if you kept it. Make every delete path clean up first.
 - [ ] **A replace of a row that doesn't exist** throws a `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR` (`data.tableName`, `data.id`), not a plain `Error` whose message said "there is no document". Update code or tests that matched the message.
 - [ ] **A required protected column no extension wrote** is refused with `COLUMN_RULE_ERROR` (`rule: "protectFromCaller"`) before the write, instead of Convex's missing-field error. Update code or tests that matched Convex's message.

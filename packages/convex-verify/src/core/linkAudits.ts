@@ -12,7 +12,7 @@ import type {
 } from 'convex/server';
 import type { GenericId } from 'convex/values';
 
-import type { LinksRuntime } from './links';
+import { targetExists, type LinksRuntime } from './links';
 import type { LinkedTables } from './linkTypes';
 import type { DataModelForSchema } from './types';
 
@@ -48,16 +48,17 @@ export const buildLinkAudits = (links: LinksRuntime) => {
 		return found;
 	};
 
-	/** Reads each source once per page: many rows usually share one. */
+	/** Reads each source once per page: many rows usually share one. Keyed by table too, since an id may be in the wrong one. */
 	const sourceReader = (ctx: AnyCtx) => {
-		const sources = new Map<string, Promise<Doc | null>>();
-		return (link: Link, id: string) => {
-			let source = sources.get(id);
-			if (!source) {
-				source = ctx.db.get(link.from, id) as Promise<Doc | null>;
-				sources.set(id, source);
+		const sources = new Map<string, Promise<boolean>>();
+		return (link: Link, id: unknown) => {
+			const key = `${link.from}:${String(id)}`;
+			let exists = sources.get(key);
+			if (!exists) {
+				exists = targetExists(ctx.db, link.from, id);
+				sources.set(key, exists);
 			}
-			return source;
+			return exists;
 		};
 	};
 

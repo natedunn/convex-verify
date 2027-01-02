@@ -72,7 +72,7 @@ export type MutationCtxForSchema<S extends SchemaDefinition<GenericSchema, boole
  * What a `uniqueColumn` conflict adds to the `ConvexError`'s `data`, next to
  * `code: 'UNIQUE_COLUMN_VERIFICATION_ERROR'` and `message`. `existingId` is
  * the row that already has the value. A config error (an index with more
- * than one field) throws the same code without these fields.
+ * than one field) throws a plain `Error` when `verifyConfig` runs.
  */
 export type UniqueColumnConflict = {
 	tableName: string;

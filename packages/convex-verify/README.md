@@ -261,7 +261,7 @@ const { wrapDb, verify } = verifyConfig(schema, {
 });
 ```
 
-Every key is checked against your schema: an unknown table, column or index is a TypeScript error, and a runtime error from untyped code.
+Every key is checked against your schema: an unknown option, table, column or index is a TypeScript error, and a runtime error from untyped code when `verifyConfig` runs.
 
 | Returns  | Description                                                                                       |
 | -------- | ------------------------------------------------------------------------------------------------- |
@@ -340,7 +340,7 @@ await ctx.dangerouslyPatch("posts", post._id, { views: 0 }, { skipAllRules: true
 | `{ skip: [...] }`       | The rules you name: `"protectFromCaller"`, `"lockAfterInsert"`, `"extensions"`, `"links"`, `"uniqueRow"`, `"uniqueColumn"`. The rest run, and the types lift only the named column rules. |
 | `{ skipAllRules: true }` | All of convex-verify. It takes Convex's own input types, so every required column must be passed. Only your Triggers and Convex's schema validation still apply, unless the schema sets [`schemaValidation: false`](#schemavalidation-false). |
 
-- **A column in both lists needs both skipped** to change it: `{ skip: ["protectFromCaller", "lockAfterInsert"] }`.
+- **A column in both lists needs both skipped** to change it: `{ skip: ["protectFromCaller", "lockAfterInsert"] }`. That includes removing it with `undefined` on a replace: with only `"lockAfterInsert"` skipped, it keeps its stored value.
 - **An extension still runs** unless you skip `"extensions"`. An extension that stamps `updatedAt` stamps it on an import too.
 - **`dangerouslyReplace` with `lockAfterInsert` skipped** keeps a locked column you leave out. Pass it as `undefined` to remove it.
 - **There's no `dangerouslyDelete`.** A delete that links refuse needs its dependents cleaned up first.
@@ -998,10 +998,10 @@ A write throws a `ConvexError` with one of these codes; a dry run or direct chec
 - `COLUMN_RULE_ERROR` - A column rule refused the write (`data` has `rule`, `tableName`, `column`)
 - `UNIQUE_ROW_VERIFICATION_ERROR` - Duplicate row detected (`data` has `tableName`, `index`, `columns`, `existingId`)
 - `UNIQUE_COLUMN_VERIFICATION_ERROR` - Duplicate column value detected (`data` has `tableName`, `index`, `column`, `existingId`)
-- `LINK_TARGET_MISSING` - A link points at a row that doesn't exist (`data.column` is the link column)
+- `LINK_TARGET_MISSING` - A link points at a row that doesn't exist, or at an id from another table (`data.column` is the link column)
 - `LINK_DELETE_BLOCKED` - Rows still point at the deleted row through a link (`data.link` is `{ from, to, linkColumn }`)
 - `ID_TABLE_MISMATCH_ERROR` - A patch, replace or delete was given an id from a different table (`data.tableName` is the table named)
-- `DOCUMENT_NOT_FOUND_ERROR` - A replace, a dry run of a patch or replace, or `getStoredDocument()` named a row that doesn't exist (`data` has `tableName`, `id`). A plain patch of a missing row fails with Convex's own error.
+- `DOCUMENT_NOT_FOUND_ERROR` - A replace, a dry run of a patch, replace or delete, or `getStoredDocument()` named a row that doesn't exist (`data` has `tableName`, `id`). A plain patch of a missing row fails with Convex's own error.
 - `EXTENSION_ERROR` - Dry runs only: an extension threw a `ConvexError`, kept in `data.data`. A real write throws the extension's own error.
 
 ---
