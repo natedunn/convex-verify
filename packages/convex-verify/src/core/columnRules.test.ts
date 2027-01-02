@@ -1,5 +1,6 @@
 import { convexTest } from "convex-test";
-import { ConvexError } from "convex/values";
+import { defineSchema, defineTable } from "convex/server";
+import { ConvexError, v } from "convex/values";
 import { describe, expect, it } from "vitest";
 
 import { modules } from "../__tests__/modules";
@@ -262,6 +263,108 @@ describe("skip: the escape hatches name the rules they skip", () => {
 			await expect(
 				wrapDb(ctx).dangerouslyPatch("posts", id, { title: "x" }, { skip: [], skipAllRules: true } as any),
 			).rejects.toThrow(/needs \{ skip/);
+		});
+	});
+});
+
+describe("a required protected column the extensions didn't write", () => {
+	/** An extension that writes authorId only on insert, or not at all. */
+	const forgetful = (writesOn: "insert" | "never") =>
+		createExtension(schema, (input) =>
+			input.tableName === "posts" && writesOn === input.operation ? { ...input.data, authorId: "author-1" } : input.data,
+		);
+
+	it("names protectFromCaller and the extensions, instead of Convex's missing-field error", async () => {
+		const t = setup();
+		const { wrapDb } = verifyConfig(schema, {
+			protectFromCaller: { posts: ["authorId"] },
+			extensions: [forgetful("never")],
+		});
+		await t.run(async (ctx) => {
+			const error = await errorOf(wrapDb(ctx).db.insert("posts", { title: "Hello", slug: "hello" }));
+			expect(error).toMatchObject({ code: "COLUMN_RULE_ERROR", rule: "protectFromCaller", tableName: "posts", column: "authorId" });
+			expect(error?.message).toContain("still missing after the extensions ran on this insert");
+			expect(await ctx.db.query("posts").collect()).toHaveLength(0);
+		});
+	});
+
+	it("checks replace too: a protected column that isn't locked must be written again", async () => {
+		const t = setup();
+		const { wrapDb } = verifyConfig(schema, {
+			protectFromCaller: { posts: ["authorId"] },
+			extensions: [forgetful("insert")],
+		});
+		await t.run(async (ctx) => {
+			const id = await wrapDb(ctx).db.insert("posts", { title: "Hello", slug: "hello" });
+			const error = await errorOf(wrapDb(ctx).db.replace("posts", id, { title: "New", slug: "hello" }));
+			expect(error).toMatchObject({ rule: "protectFromCaller", column: "authorId" });
+			expect(error?.message).toContain("on replaces too");
+			// A patch needs no whole document, so it isn't checked.
+			await wrapDb(ctx).db.patch("posts", id, { title: "Patched" });
+		});
+	});
+
+	it("is fine when the column is locked (a replace carries it over) or optional", async () => {
+		const t = setup();
+		const { wrapDb } = postRules();
+		await t.run(async (ctx) => {
+			// updatedAt is protected but optional; authorId is locked, so a replace keeps it.
+			const id = await wrapDb(ctx).db.insert("posts", { title: "Hello", slug: "hello" });
+			await wrapDb(ctx).db.replace("posts", id, { title: "New", slug: "hello" });
+			expect(await ctx.db.get("posts", id)).toMatchObject({ title: "New", authorId: "author-1" });
+		});
+	});
+
+	it("says what to skip when the write skips extensions, and when there are none", async () => {
+		const t = setup();
+		await t.run(async (ctx) => {
+			const skipped = await errorOf(
+				postRules().wrapDb(ctx).dangerouslyInsert("posts", { title: "x", slug: "x" }, { skip: ["extensions"] }),
+			);
+			expect(skipped?.message).toContain('{ skip: ["extensions", "protectFromCaller"] }');
+
+			const none = await errorOf(
+				verifyConfig(schema, { protectFromCaller: { posts: ["authorId"] } }).wrapDb(ctx).db.insert("posts", { title: "x", slug: "x" }),
+			);
+			expect(none?.message).toContain("no extensions are configured");
+		});
+	});
+
+	it("is in a dry run's errors", async () => {
+		const t = setup();
+		const { verify } = verifyConfig(schema, {
+			protectFromCaller: { posts: ["authorId"] },
+			extensions: [forgetful("never")],
+		});
+		await t.run(async (ctx) => {
+			const result = await verify.dryRunInsert(ctx, "posts", { title: "x", slug: "x" });
+			expect(result).toMatchObject({ ok: false, errors: [{ rule: "protectFromCaller", column: "authorId" }] });
+		});
+	});
+
+	it("in a union table, only counts a column every member requires", async () => {
+		const t = setup();
+		const { wrapDb } = verifyConfig(schema, { protectFromCaller: { events: ["kind", "x"] } });
+		await t.run(async (ctx) => {
+			// x is required only for clicks, so a view without it is fine.
+			await wrapDb(ctx).dangerouslyInsert("events", { kind: "view", page: "/" }, { skip: ["protectFromCaller"] });
+			// kind is required in every member, so it's checked.
+			const error = await errorOf(wrapDb(ctx).db.insert("events", { page: "/" } as any));
+			expect(error).toMatchObject({ rule: "protectFromCaller", column: "kind" });
+		});
+	});
+
+	it("runs the same with schemaValidation: false, where Convex would store the row", async () => {
+		const loose = defineSchema(
+			{ posts: defineTable({ title: v.string(), authorId: v.string() }) },
+			{ schemaValidation: false },
+		);
+		const t = convexTest(loose, modules);
+		const { wrapDb } = verifyConfig(loose, { protectFromCaller: { posts: ["authorId"] } });
+		await t.run(async (ctx) => {
+			expect(await errorOf(wrapDb(ctx).db.insert("posts", { title: "x" }))).toMatchObject({ column: "authorId" });
+			// Convex alone accepts it.
+			await ctx.db.insert("posts", { title: "x" } as any);
 		});
 	});
 });

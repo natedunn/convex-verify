@@ -9,6 +9,8 @@ import {
 	carryLockedColumns,
 	checkCallerColumns,
 	checkLockedAfterExtensions,
+	checkProtectedWritten,
+	requiredProtectedColumns,
 	type UniqueChecker,
 	type UniqueWrite,
 } from './builtins';
@@ -115,10 +117,12 @@ export const verifyConfig = <
 		: null;
 	const links = configs.links ? buildLinks(_schema, configs.links as any) : null;
 	const extensions = (configs.extensions ?? []) as readonly Extension<any>[];
+	const requiredProtected = requiredProtectedColumns(_schema, columnLists.protectFromCaller);
 
 	/**
 	 * Every rule of one write, in order, without the write: the caller's column
-	 * rules → extensions → `lockAfterInsert` on what extensions returned →
+	 * rules → extensions → required protected columns written (insert, replace)
+	 * → `lockAfterInsert` on what extensions returned →
 	 * links → `uniqueRow` → `uniqueColumn`. A write throws the first error; a
 	 * dry run collects them all (an extension that throws stops it, since the
 	 * checks after it need its data).
@@ -163,6 +167,18 @@ export const verifyConfig = <
 				}
 				throw error;
 			}
+		}
+
+		if (write.operation !== 'patch' && !skip.has('protectFromCaller')) {
+			report(
+				checkProtectedWritten(
+					requiredProtected,
+					tableName,
+					data,
+					write.operation,
+					skip.has('extensions') ? 'skipped' : extensions.length > 0 ? 'ran' : 'none',
+				),
+			);
 		}
 
 		if (write.operation !== 'insert' && !skip.has('lockAfterInsert')) {

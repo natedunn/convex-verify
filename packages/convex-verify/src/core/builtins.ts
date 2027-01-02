@@ -151,6 +151,80 @@ export const checkLockedAfterExtensions = (
 	return errors;
 };
 
+type AnyValidator = {
+	kind: string;
+	isOptional?: string;
+	fields?: Record<string, AnyValidator>;
+	members?: AnyValidator[];
+};
+
+/**
+ * Whether every document of a table must have `column`. In a union table the
+ * column counts only when every member requires it: a row of a member without
+ * the column is fine without it, and the check can't tell which member a row
+ * is meant to be.
+ */
+const requiredIn = (validator: AnyValidator, column: string): boolean => {
+	if (validator.kind === 'object') {
+		return validator.fields?.[column]?.isOptional === 'required';
+	}
+	if (validator.kind === 'union') {
+		const members = validator.members ?? [];
+		return members.length > 0 && members.every((member) => requiredIn(member, column));
+	}
+	return false;
+};
+
+/**
+ * The protected columns every document of their table must have, read from
+ * the schema. Only an extension can write them, so one still missing after
+ * extensions ran is an extension's bug, not the caller's.
+ */
+export const requiredProtectedColumns = (
+	schema: SchemaDefinition<GenericSchema, boolean>,
+	protectFromCaller: ColumnList,
+): ColumnList =>
+	Object.fromEntries(
+		Object.entries(protectFromCaller).map(([tableName, columns]) => {
+			const validator = (schema.tables[tableName] as { validator?: AnyValidator } | undefined)
+				?.validator;
+			return [
+				tableName,
+				validator ? (columns ?? []).filter((column) => requiredIn(validator, column)) : [],
+			];
+		}),
+	);
+
+/**
+ * After extensions, on insert and replace: a required protected column must be
+ * in the data by now. Convex would refuse the write anyway, but its error
+ * points at the write, not at the extension that forgot the column. Runs with
+ * schema validation on or off, like every rule.
+ */
+export const checkProtectedWritten = (
+	required: ColumnList,
+	tableName: string,
+	data: Record<string, unknown>,
+	operation: 'insert' | 'replace',
+	extensions: 'ran' | 'skipped' | 'none',
+): ColumnRuleErrorData[] =>
+	(required[tableName] ?? [])
+		.filter((column) => data[column] === undefined)
+		.map((column) =>
+			columnRuleError(
+				'protectFromCaller',
+				tableName,
+				column,
+				`${tableName}.${column} is required and in protectFromCaller, so an extension must write it, but ${
+					extensions === 'ran'
+						? `it's still missing after the extensions ran on this ${operation}. The extension that writes it for [${tableName}] must return it, on ${operation === 'insert' ? 'inserts' : 'replaces'} too.`
+						: extensions === 'skipped'
+							? `this ${operation} skips extensions. To pass it yourself, skip both: ${dangerousMethod[operation]}(..., { skip: ["extensions", "protectFromCaller"] }).`
+							: `no extensions are configured. Add one that writes it, or take it out of protectFromCaller.`
+				}`,
+			),
+		);
+
 /** Deep equality for Convex values: primitives, bigint, bytes, arrays and objects. */
 export const sameConvexValue = (a: unknown, b: unknown): boolean => {
 	if (Object.is(a, b)) {

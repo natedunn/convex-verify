@@ -250,10 +250,11 @@ Every rule of a write runs before the write, in this order. The first that fails
 1. **`protectFromCaller`**: the caller passed a protected column
 2. **`lockAfterInsert`** on what the caller passed (patch, replace)
 3. **`extensions`**, in array order
-4. **`lockAfterInsert`** on what the extensions returned (patch, replace)
-5. **`links`**: each link column the write sets points at a row that exists
-6. **`uniqueRow`**, then **`uniqueColumn`**
-7. the write
+4. **`protectFromCaller`** again (insert, replace): each protected column the schema requires is there, so an extension wrote it
+5. **`lockAfterInsert`** on what the extensions returned (patch, replace)
+6. **`links`**: each link column the write sets points at a row that exists
+7. **`uniqueRow`**, then **`uniqueColumn`**
+8. the write
 
 `ctx.db.delete` checks the id's table and the links that point at the table, then deletes.
 
@@ -287,6 +288,7 @@ What each write does:
 - **Nothing is stripped silently.** A blocked column is a TypeScript error, and a `ConvexError` with code `COLUMN_RULE_ERROR` from untyped code. The error names the rule and the way around it, e.g. `posts.orgId is in lockAfterInsert: it can't change after insert. Leave it out. To change it anyway, use ctx.dangerouslyPatch(..., { skip: ["lockAfterInsert"] }).`
 - **On insert and replace, `undefined` counts as left out.** On a patch it removes the field, so it counts as a change.
 - **`ctx.db.replace` removes the fields you leave out,** as in plain Convex, except locked columns, which it carries over. A protected column that isn't locked is removed unless an extension writes it.
+- **A required protected column must come from an extension.** Only an extension can write it, so if it's still missing after the extensions ran on an insert or replace, the write is refused with `COLUMN_RULE_ERROR` (`rule: "protectFromCaller"`), e.g. `posts.authorId is required and in protectFromCaller, so an extension must write it, but it's still missing after the extensions ran on this insert.` Convex would refuse the write too, but its missing-field error points at the write, not at the extension. "Required" comes from the schema: an optional column isn't checked, and in a union table only a column every member requires is. A patch isn't checked, since it doesn't write a whole document.
 - **A rule never writes a value.** Defaults, timestamps and the signed-in author come from an [extension](#extensions), or from the caller.
 
 ### Types
@@ -820,7 +822,7 @@ export const viewsToNumbers = migrations.define({
 
 ### `schemaValidation: false`
 
-convex-verify's rules don't depend on it: they run the same with it on or off. What you lose is Convex checking every write against the schema, which is what catches the writes TypeScript can't see:
+convex-verify's rules don't depend on it: they run the same with it on or off, including the check that a required protected column was written. What you lose is Convex checking every write against the schema, which is what catches the writes TypeScript can't see:
 
 - code that uses `as any`, and mutations that take `v.any()` arguments
 - `{ skipAllRules: true }` writes, and migrations that skip the rules, which nothing else checks

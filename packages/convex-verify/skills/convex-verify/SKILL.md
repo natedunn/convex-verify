@@ -91,7 +91,7 @@ Mutations import `mutation` / `internalMutation` from `./functions`, and helper 
 
 `ctx.db.delete` is refused while rows still point at the row through a link. Column rules, extensions and uniqueness don't run.
 
-Order: `protectFromCaller` → `lockAfterInsert` on the caller's data → `extensions` → `lockAfterInsert` on what they returned → link targets → `uniqueRow` → `uniqueColumn` → the write. The first failure throws, and nothing is written.
+Order: `protectFromCaller` → `lockAfterInsert` on the caller's data → `extensions` → required protected columns present (insert, replace) → `lockAfterInsert` on what they returned → link targets → `uniqueRow` → `uniqueColumn` → the write. The first failure throws, and nothing is written.
 
 Writes on one `ctx` run one at a time, in the order you call them, even in a `Promise.all`, so two inserts of one unique value can't both pass.
 
@@ -102,6 +102,7 @@ An extension gets the row about to be written and returns the row to write. Use 
 - **Its `ctx.db` can only read.** It changes the row being written, and nothing else. To write other rows, use a convex-helpers Trigger, which runs after the write, or code in the mutation.
 - **Take a single `input` parameter** so TypeScript narrows `input.data` by `input.tableName` and `input.operation`. On insert, `data` is typed as the whole document, but protected columns aren't in it until an extension writes them: don't read one from `input.data`.
 - **Set a locked column only on `"insert"`.** On a patch or replace, setting or changing it is refused.
+- **Write every required protected column on insert, and on replace unless it's also locked** (a replace carries locked columns over, and removes anything else left out). One still missing after the extensions ran is refused with `COLUMN_RULE_ERROR` and `rule: "protectFromCaller"`, whose message says an extension must write it: fix the extension, not the caller. Optional columns aren't checked, and in a union table only columns every member requires are.
 - **Put every column it writes in `protectFromCaller`,** unless callers may pass it too (a default the extension fills only when missing).
 
 ## Escape hatches
@@ -260,7 +261,7 @@ Every built-in failure is a `ConvexError` whose `data` has a `code` and a `messa
 
 | `code` | Meaning |
 | --- | --- |
-| `COLUMN_RULE_ERROR` | The write passed a column that a rule blocks, or an extension changed a locked column. `data.rule` and `data.column` name them. |
+| `COLUMN_RULE_ERROR` | The write passed a column that a rule blocks, an extension changed a locked column, or a required protected column is still missing after the extensions ran (the extension didn't write it). `data.rule` and `data.column` name them. |
 | `UNIQUE_ROW_VERIFICATION_ERROR` | Another row has the same values for every field of a `uniqueRow` index. `data` also has `tableName`, `index`, `columns` and `existingId`, the row that's already there. |
 | `UNIQUE_COLUMN_VERIFICATION_ERROR` | Another row has the same value for a `uniqueColumn` index. `data` also has `tableName`, `index`, `column` and `existingId`. |
 | `LINK_TARGET_MISSING` | The link column points at a row that doesn't exist. `data.column` is the link column. |
