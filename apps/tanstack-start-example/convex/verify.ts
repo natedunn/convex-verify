@@ -51,10 +51,17 @@ export const normalizeSlugs = createExtension(schema, (input) => {
 
 // The one place convex-verify writes data: an extension. New users and profiles
 // start as "pending", stamped with the time they were created.
-export const stampNewRows = createExtension(schema, (input) => {
-	if (input.operation !== "insert") return input.data;
-	if (input.tableName === "users" || input.tableName === "defaultProfiles") {
+export const stampNewRows = createExtension(schema, async (input) => {
+	if (input.tableName !== "users" && input.tableName !== "defaultProfiles") return input.data;
+	if (input.operation === "insert") {
 		return { ...input.data, status: "pending", createdAt: Date.now() };
+	}
+	// A replace removes a protected column unless an extension writes it, and
+	// status is required, so keep the stored one. createdAt is locked, so the
+	// replace already carries it over.
+	if (input.operation === "replace") {
+		const current = await input.ctx.db.get(input.tableName, input.patchId);
+		return { ...input.data, status: current?.status ?? "pending" };
 	}
 	return input.data;
 });

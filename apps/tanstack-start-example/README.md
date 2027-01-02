@@ -18,7 +18,7 @@ No relative imports, no secondary repo checkout.
 
 ## What it tests
 
-- extensions: `status` and `createdAt` are in `protectFromCaller`, so callers can't pass them, and the `stampNewRows` extension writes them on insert. `createdAt` is in `lockAfterInsert` too, so nobody changes it after. A query previews the insert with `verify.dryRunInsert`, without writing.
+- extensions: `status` and `createdAt` are in `protectFromCaller`, so callers can't pass them, and the `stampNewRows` extension writes them on insert. `createdAt` is in `lockAfterInsert` too, so nobody changes it after, and a replace carries it over. `status` isn't locked, so on a replace the extension keeps the stored one: a replace removes a protected column no extension writes, and `status` is required. A query previews the insert with `verify.dryRunInsert`, without writing.
 - `lockAfterInsert`: a normal `ctx.db.patch` that changes `ownerId` is refused with `COLUMN_RULE_ERROR`; `ctx.dangerouslyPatch(..., { skip: ["lockAfterInsert"] })` changes it on purpose.
 - `uniqueColumn`: duplicate emails are rejected, after an extension (`createExtension`) lowercases and trims them.
 - `uniqueRow`: the same slug is allowed in different teams but not twice in one team.
