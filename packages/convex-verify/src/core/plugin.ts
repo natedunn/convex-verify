@@ -37,11 +37,12 @@ export type InsertExtensionContext<
 
 /**
  * The written row as stored before this write. Reads it on the first call
- * only, and every extension of the write shares that read. Throws a
+ * only, and every extension of the write shares that read. It's frozen, all
+ * the way down: to build on it, spread it (`{ ...stored, title }`). Throws a
  * `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR` if the row doesn't exist.
  */
 type GetStoredDocument<TN extends string, DM extends DMGeneric> = () => Promise<
-	TN extends TableNamesInDataModel<DM> ? DocumentByName<DM, TN> : Record<string, unknown>
+	Readonly<TN extends TableNamesInDataModel<DM> ? DocumentByName<DM, TN> : Record<string, unknown>>
 >;
 
 export type PatchExtensionContext<

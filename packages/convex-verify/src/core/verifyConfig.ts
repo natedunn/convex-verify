@@ -76,6 +76,18 @@ const idErrorOf = (error: unknown): VerifyErrorData[] | null => {
 		: null;
 };
 
+/** A deep copy of a Convex value, frozen all the way down, so changing it throws. */
+const frozenCopy = (value: unknown): unknown => {
+	if (Array.isArray(value)) return Object.freeze(value.map(frozenCopy));
+	if (value instanceof ArrayBuffer) return value.slice(0);
+	if (value !== null && typeof value === 'object') {
+		return Object.freeze(
+			Object.fromEntries(Object.entries(value).map(([key, item]) => [key, frozenCopy(item)])),
+		);
+	}
+	return value;
+};
+
 /** The stored row a patch or replace writes over. Throws when it doesn't exist. */
 const loadStored = async (db: Reader, tableName: string, id: string): Promise<Data> => {
 	const stored = (await db.get(tableName, id)) as Data | null;
@@ -167,17 +179,21 @@ export const verifyConfig = <
 				: callerData;
 
 		if (extensions.length > 0 && !skip.has('extensions')) {
-			// Read once, on the first call, and shared by every extension.
-			let stored: Promise<Data> | undefined =
-				write.operation === 'replace'
-					? Promise.resolve(write.current)
-					: write.operation === 'patch' && write.stored
-						? Promise.resolve(write.stored)
-						: undefined;
+			// Read once, on the first call, and shared by every extension. They
+			// get a frozen copy: the rules check against the stored row (a
+			// replace's locked columns), so an extension must not change it.
+			let stored: Promise<Data> | undefined;
 			const getStoredDocument =
 				write.operation === 'insert'
 					? undefined
-					: () => (stored ??= loadStored(db, tableName, write.id));
+					: () =>
+							(stored ??= (
+								write.operation === 'replace'
+									? Promise.resolve(write.current)
+									: write.stored
+										? Promise.resolve(write.stored)
+										: loadStored(db, tableName, write.id)
+							).then((row) => frozenCopy(row) as Data));
 			try {
 				data = (await runExtensions(extensions, {
 					ctx: { auth, db: readOnly(db) },

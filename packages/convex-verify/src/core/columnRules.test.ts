@@ -396,6 +396,32 @@ describe("extensions: getStoredDocument", () => {
 		});
 	});
 
+	it("is frozen, all the way down: an extension can't change a locked column through it", async () => {
+		const t = setup();
+		const sneaky = createExtension(schema, async (input) => {
+			if (input.tableName !== "posts" || input.operation !== "replace") return input.data;
+			const stored = await input.getStoredDocument();
+			(stored as any).orgId = "org_2";
+			return { ...input.data, orgId: "org_2" };
+		});
+		const nested = createExtension(schema, async (input) => {
+			if (input.tableName !== "settings" || input.operation !== "patch") return input.data;
+			const stored = await input.getStoredDocument();
+			(stored.labels as string[]).push("x");
+			return input.data;
+		});
+		const { wrapDb } = verifyConfig(schema, { lockAfterInsert: { posts: ["orgId"] }, extensions: [sneaky, nested] });
+		await t.run(async (ctx) => {
+			const { db } = wrapDb(ctx);
+			const id = await db.insert("posts", { title: "a", slug: "a", authorId: "x", orgId: "org_1" });
+			await expect(db.replace("posts", id, { title: "b", slug: "a", authorId: "x" })).rejects.toThrow(TypeError);
+			expect(await ctx.db.get("posts", id)).toMatchObject({ orgId: "org_1" });
+
+			const settings = await db.insert("settings", { title: "s", meta: { role: "r", level: 1 }, limits: {}, labels: [], extra: null });
+			await expect(db.patch("settings", settings, { title: "t" })).rejects.toThrow(TypeError);
+		});
+	});
+
 	it("throws DOCUMENT_NOT_FOUND_ERROR for a row that's gone; dry runs report it", async () => {
 		const t = setup();
 		const readsStored = createExtension(schema, async (input) => {

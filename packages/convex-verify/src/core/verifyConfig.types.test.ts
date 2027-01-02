@@ -136,6 +136,8 @@ function assertConfigTypes() {
 			void title;
 			// @ts-expect-error the stored row has the table's columns only
 			void stored.email;
+			// @ts-expect-error the stored row is read-only: spread it instead
+			stored.title = 'x';
 		}
 		if (input.operation === 'insert') {
 			// @ts-expect-error an insert has no stored row
