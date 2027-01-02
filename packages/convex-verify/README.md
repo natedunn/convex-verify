@@ -929,6 +929,7 @@ type ExtensionInput = {
 	tableName: string;
 	operation: "insert" | "patch" | "replace";
 	patchId?: GenericId; // the written row's id, on patch and replace
+	getStoredDocument?: () => Promise<Doc>; // the row before this write, on patch and replace
 	schema: SchemaDefinition;
 	data: unknown; // the row so far: what the caller passed, after earlier extensions
 };
@@ -936,15 +937,17 @@ type ExtensionInput = {
 
 On a replace, `data` is the whole new document, with locked columns already carried over.
 
+**`input.getStoredDocument()`** returns the row as stored before this write, typed by table. A patch's `data` holds only the changed fields, so this is how an extension sees the rest: `{ ...(await input.getStoredDocument()), ...input.data }` is the row after the patch, as far as the extensions so far have it (a key patched to `undefined` removes that field). It reads on the first call only, and every extension of the write shares that read; on a replace the row is already loaded, so it costs nothing. An extension that doesn't call it reads nothing. It throws a `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR` if the row doesn't exist. On insert there's no stored row, and it's `undefined`.
+
 ### Example: refusing a write
 
 ```ts
 const ownership = createExtension(schema, async (input) => {
 	if (input.tableName !== "posts" || input.operation === "insert") return input.data;
 
-	const post = await input.ctx.db.get("posts", input.patchId);
+	const post = await input.getStoredDocument();
 	const identity = await input.ctx.auth.getUserIdentity();
-	if (post?.authorId !== identity?.subject) {
+	if (post.authorId !== identity?.subject) {
 		throw new ConvexError({ code: "UNAUTHORIZED", message: "You can't edit this post." });
 	}
 	return input.data;
@@ -996,6 +999,7 @@ A write throws a `ConvexError` with one of these codes; a dry run or direct chec
 - `LINK_TARGET_MISSING` - A link points at a row that doesn't exist (`data.column` is the link column)
 - `LINK_DELETE_BLOCKED` - Rows still point at the deleted row through a link (`data.link` is `{ from, to, linkColumn }`)
 - `ID_TABLE_MISMATCH_ERROR` - A patch, replace or delete was given an id from a different table (`data.tableName` is the table named)
+- `DOCUMENT_NOT_FOUND_ERROR` - A replace, a dry run of a patch or replace, or `getStoredDocument()` named a row that doesn't exist (`data` has `tableName`, `id`). A plain patch of a missing row fails with Convex's own error.
 - `EXTENSION_ERROR` - Dry runs only: an extension threw a `ConvexError`, kept in `data.data`. A real write throws the extension's own error.
 
 ---

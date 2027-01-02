@@ -29,6 +29,7 @@ export type {
 	UniqueColumnErrorData,
 	UniqueRowErrorData,
 	IdTableMismatchErrorData,
+	DocumentNotFoundErrorData,
 	ExtensionErrorData,
 	// Checks without a write
 	CheckResult,

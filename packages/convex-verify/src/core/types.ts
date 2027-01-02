@@ -133,6 +133,14 @@ export type IdTableMismatchErrorData = {
 	tableName: string;
 };
 
+/** A patch or replace named a row that doesn't exist (anymore). */
+export type DocumentNotFoundErrorData = {
+	code: 'DOCUMENT_NOT_FOUND_ERROR';
+	message: string;
+	tableName: string;
+	id: string;
+};
+
 /**
  * A dry run's report of a `ConvexError` an extension threw. Writes rethrow the
  * extension's own error; a dry run can only return data, so it keeps the
@@ -151,6 +159,7 @@ export type VerifyErrorData =
 	| UniqueRowErrorData
 	| LinkErrorData
 	| IdTableMismatchErrorData
+	| DocumentNotFoundErrorData
 	| ExtensionErrorData;
 
 /** What a check without a write returns: `ok`, or every error it found. */

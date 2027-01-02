@@ -194,9 +194,11 @@ describe("replace", () => {
 			);
 			const post = await db.insert("posts", { title: "x", slug: "x", authorId: "a" });
 			await ctx.db.delete("posts", post);
-			expect((await errorOf(db.replace("posts", post, { title: "x", slug: "x", authorId: "a" })))?.message).toContain(
-				"there is no document in [posts]",
-			);
+			expect(await errorOf(db.replace("posts", post, { title: "x", slug: "x", authorId: "a" }))).toMatchObject({
+				code: "DOCUMENT_NOT_FOUND_ERROR",
+				tableName: "posts",
+				id: post,
+			});
 		});
 	});
 });
@@ -365,6 +367,67 @@ describe("a required protected column the extensions didn't write", () => {
 			expect(await errorOf(wrapDb(ctx).db.insert("posts", { title: "x" }))).toMatchObject({ column: "authorId" });
 			// Convex alone accepts it.
 			await ctx.db.insert("posts", { title: "x" } as any);
+		});
+	});
+});
+
+describe("extensions: getStoredDocument", () => {
+	it("gives patch and replace the row before the write, read once and shared; insert has none", async () => {
+		const t = setup();
+		const seen: { operation: string; stored: unknown; data: unknown }[] = [];
+		const record = createExtension(schema, async (input) => {
+			if (input.tableName !== "posts") return input.data;
+			seen.push({ operation: input.operation, stored: await input.getStoredDocument?.(), data: input.data });
+			return input.data;
+		});
+		const { wrapDb } = verifyConfig(schema, { extensions: [record, record] });
+		await t.run(async (ctx) => {
+			const { db } = wrapDb(ctx);
+			const id = await db.insert("posts", { title: "Hello", slug: "hello", authorId: "a" });
+			await db.patch("posts", id, { title: "Patched" });
+			await db.replace("posts", id, { title: "Replaced", slug: "hello", authorId: "a" });
+
+			const [insert1, , patch1, patch2, replace1] = seen;
+			expect(insert1).toMatchObject({ operation: "insert", stored: undefined });
+			// The patch's data is only the changed fields; the stored row is whole, and shared.
+			expect(patch1).toMatchObject({ operation: "patch", data: { title: "Patched" }, stored: { _id: id, title: "Hello", slug: "hello" } });
+			expect(patch2!.stored).toBe(patch1!.stored);
+			expect(replace1).toMatchObject({ operation: "replace", stored: { _id: id, title: "Patched" } });
+		});
+	});
+
+	it("throws DOCUMENT_NOT_FOUND_ERROR for a row that's gone; dry runs report it", async () => {
+		const t = setup();
+		const readsStored = createExtension(schema, async (input) => {
+			if (input.operation !== "insert") await input.getStoredDocument();
+			return input.data;
+		});
+		const { wrapDb, verify } = verifyConfig(schema, { extensions: [readsStored] });
+		await t.run(async (ctx) => {
+			const id = await wrapDb(ctx).db.insert("posts", { title: "Hello", slug: "hello", authorId: "a" });
+			await ctx.db.delete("posts", id);
+
+			expect(await errorOf(wrapDb(ctx).db.patch("posts", id, { title: "x" }))).toMatchObject({
+				code: "DOCUMENT_NOT_FOUND_ERROR",
+				tableName: "posts",
+				id,
+			});
+			const notFound = { ok: false, errors: [{ code: "DOCUMENT_NOT_FOUND_ERROR", id }] };
+			expect(await verify.dryRunPatch(ctx, "posts", id, { title: "x" })).toMatchObject(notFound);
+			expect(await verify.dryRunReplace(ctx, "posts", id, { title: "x", slug: "x", authorId: "a" })).toMatchObject(notFound);
+		});
+	});
+
+	it("dryRunPatch reports a row that's gone even without extensions", async () => {
+		const t = setup();
+		const { verify } = verifyConfig(schema, {});
+		await t.run(async (ctx) => {
+			const id = await ctx.db.insert("posts", { title: "Hello", slug: "hello", authorId: "a" });
+			await ctx.db.delete("posts", id);
+			expect(await verify.dryRunPatch(ctx, "posts", id, { title: "x" })).toMatchObject({
+				ok: false,
+				errors: [{ code: "DOCUMENT_NOT_FOUND_ERROR" }],
+			});
 		});
 	});
 });

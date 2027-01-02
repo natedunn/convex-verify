@@ -45,7 +45,7 @@ type Reader = {
 
 type Write =
 	| { operation: 'insert' }
-	| { operation: 'patch'; id: string }
+	| { operation: 'patch'; id: string; stored?: Data }
 	| { operation: 'replace'; id: string; current: Data };
 
 /** A db that can only read, built at runtime too, so an extension can't write even from untyped code. */
@@ -68,11 +68,27 @@ const extensionError = (error: ConvexError<any>): ExtensionErrorData => ({
 	data: error.data,
 });
 
-/** An id from another table, as a check without a write reports it. */
-const idErrorOf = (error: unknown): VerifyErrorData[] | null =>
-	error instanceof ConvexError && (error.data as { code?: unknown })?.code === 'ID_TABLE_MISMATCH_ERROR'
-		? [error.data as VerifyErrorData]
+/** An id from another table or a row that's gone, as a check without a write reports it. */
+const idErrorOf = (error: unknown): VerifyErrorData[] | null => {
+	const code = error instanceof ConvexError ? (error.data as { code?: unknown })?.code : undefined;
+	return code === 'ID_TABLE_MISMATCH_ERROR' || code === 'DOCUMENT_NOT_FOUND_ERROR'
+		? [(error as ConvexError<any>).data as VerifyErrorData]
 		: null;
+};
+
+/** The stored row a patch or replace writes over. Throws when it doesn't exist. */
+const loadStored = async (db: Reader, tableName: string, id: string): Promise<Data> => {
+	const stored = (await db.get(tableName, id)) as Data | null;
+	if (!stored) {
+		throw new ConvexError({
+			code: 'DOCUMENT_NOT_FOUND_ERROR',
+			message: `There is no document in [${tableName}] with id ${id}.`,
+			tableName,
+			id,
+		});
+	}
+	return stored;
+};
 
 const checkConfig = (schema: SchemaDefinition<GenericSchema, boolean>, configs: Record<string, unknown>) => {
 	if ('columns' in configs) {
@@ -151,12 +167,24 @@ export const verifyConfig = <
 				: callerData;
 
 		if (extensions.length > 0 && !skip.has('extensions')) {
+			// Read once, on the first call, and shared by every extension.
+			let stored: Promise<Data> | undefined =
+				write.operation === 'replace'
+					? Promise.resolve(write.current)
+					: write.operation === 'patch' && write.stored
+						? Promise.resolve(write.stored)
+						: undefined;
+			const getStoredDocument =
+				write.operation === 'insert'
+					? undefined
+					: () => (stored ??= loadStored(db, tableName, write.id));
 			try {
 				data = (await runExtensions(extensions, {
 					ctx: { auth, db: readOnly(db) },
 					tableName,
 					operation: write.operation,
 					patchId: write.operation === 'insert' ? undefined : write.id,
+					getStoredDocument,
 					schema: _schema,
 					data,
 				})) as Data;
@@ -204,15 +232,6 @@ export const verifyConfig = <
 		return { data, errors };
 	};
 
-	/** The stored document a replace starts from. */
-	const loadForReplace = async (db: Reader, tableName: string, id: string): Promise<Data> => {
-		const current = (await db.get(tableName, id)) as Data | null;
-		if (!current) {
-			throw new Error(`convex-verify: replace: there is no document in [${tableName}] with id ${id}.`);
-		}
-		return current;
-	};
-
 	/** Reasons deleting `id` would break a link. Reads only. */
 	const deleteErrors = async (db: Reader, tableName: string, id: string) =>
 		links ? await links.checkDelete(db, tableName, id) : [];
@@ -231,16 +250,28 @@ export const verifyConfig = <
 				? { ok: true as const, data }
 				: { ok: true as const };
 
-	/** Runs a check that starts by checking the id: an id from another table is an error in the result. */
-	const withIdCheck = async <T>(db: Reader, tableName: string, id: unknown, run: () => Promise<T>) => {
+	/**
+	 * Runs a check that starts by checking the id, and for a patch or replace
+	 * loads the stored row: an id from another table, or a row that's gone, is
+	 * an error in the result.
+	 */
+	const withIdCheck = async <T>(
+		db: Reader,
+		tableName: string,
+		id: unknown,
+		run: (stored: Data | undefined) => Promise<T>,
+		load = false,
+	) => {
+		let stored: Data | undefined;
 		try {
 			assertIdInTable(db, tableName, id);
+			if (load) stored = await loadStored(db, tableName, id as string);
 		} catch (error) {
 			const errors = idErrorOf(error);
 			if (errors) return { ok: false as const, errors };
 			throw error;
 		}
-		return await run();
+		return await run(stored);
 	};
 
 	const directCheck =
@@ -274,34 +305,46 @@ export const verifyConfig = <
 		},
 		async dryRunPatch(ctx: Ctx, tableName: string, id: string, value: Data, options?: unknown) {
 			const skip = dryRunSkip('verify.dryRunPatch()', options);
-			return withIdCheck(ctx.db, tableName, id, async () => {
-				const { data, errors } = await runRules(
-					ctx.db,
-					ctx.auth,
-					tableName,
-					{ operation: 'patch', id },
-					value,
-					skip,
-					'dryRun',
-				);
-				return result(data, errors);
-			});
+			// A real patch of a missing row fails at the write, so the dry run checks it first.
+			return withIdCheck(
+				ctx.db,
+				tableName,
+				id,
+				async (stored) => {
+					const { data, errors } = await runRules(
+						ctx.db,
+						ctx.auth,
+						tableName,
+						{ operation: 'patch', id, stored },
+						value,
+						skip,
+						'dryRun',
+					);
+					return result(data, errors);
+				},
+				true,
+			);
 		},
 		async dryRunReplace(ctx: Ctx, tableName: string, id: string, value: Data, options?: unknown) {
 			const skip = dryRunSkip('verify.dryRunReplace()', options);
-			return withIdCheck(ctx.db, tableName, id, async () => {
-				const current = await loadForReplace(ctx.db, tableName, id);
-				const { data, errors } = await runRules(
-					ctx.db,
-					ctx.auth,
-					tableName,
-					{ operation: 'replace', id, current },
-					value,
-					skip,
-					'dryRun',
-				);
-				return result(data, errors);
-			});
+			return withIdCheck(
+				ctx.db,
+				tableName,
+				id,
+				async (current) => {
+					const { data, errors } = await runRules(
+						ctx.db,
+						ctx.auth,
+						tableName,
+						{ operation: 'replace', id, current: current! },
+						value,
+						skip,
+						'dryRun',
+					);
+					return result(data, errors);
+				},
+				true,
+			);
 		},
 		async dryRunDelete(ctx: { db: Reader }, tableName: string, id: string) {
 			return withIdCheck(ctx.db, tableName, id, async () =>
@@ -382,7 +425,7 @@ export const verifyConfig = <
 				await oneAtATime(async () => {
 					if (skip === 'all') return await inner.replace(tableName, id as any, value as any);
 					assertIdInTable(inner, tableName, id);
-					const current = await loadForReplace(inner, tableName, id);
+					const current = await loadStored(inner, tableName, id);
 					const { data } = await rules(tableName, { operation: 'replace', id, current }, value, skip);
 					await inner.replace(tableName, id as any, data as any);
 				});

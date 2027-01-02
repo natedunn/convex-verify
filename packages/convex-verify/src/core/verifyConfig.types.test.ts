@@ -128,6 +128,22 @@ function assertConfigTypes() {
 		extensions: [createExtension(schema, (input) => input.data), createExtension((input) => input.data)],
 	});
 
+	// getStoredDocument: the stored row, typed by table, on patch and replace only.
+	createExtension(schema, async (input) => {
+		if (input.tableName === 'posts' && input.operation === 'patch') {
+			const stored = await input.getStoredDocument();
+			const title: string = stored.title;
+			void title;
+			// @ts-expect-error the stored row has the table's columns only
+			void stored.email;
+		}
+		if (input.operation === 'insert') {
+			// @ts-expect-error an insert has no stored row
+			await input.getStoredDocument();
+		}
+		return input.data;
+	});
+
 	// An extension's db can only read: it changes the row being written, nothing else.
 	createExtension(schema, async ({ ctx, data }) => {
 		await ctx.db.query('posts').first();

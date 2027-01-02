@@ -31,7 +31,18 @@ export type InsertExtensionContext<
 	operation: "insert";
 	schema: S;
 	patchId?: undefined;
+	/** Only on patch and replace: an insert has no stored row. */
+	getStoredDocument?: undefined;
 };
+
+/**
+ * The written row as stored before this write. Reads it on the first call
+ * only, and every extension of the write shares that read. Throws a
+ * `ConvexError` with code `DOCUMENT_NOT_FOUND_ERROR` if the row doesn't exist.
+ */
+type GetStoredDocument<TN extends string, DM extends DMGeneric> = () => Promise<
+	TN extends TableNamesInDataModel<DM> ? DocumentByName<DM, TN> : Record<string, unknown>
+>;
 
 export type PatchExtensionContext<
 	TN extends string = string,
@@ -42,6 +53,8 @@ export type PatchExtensionContext<
 	tableName: TN;
 	operation: "patch";
 	patchId: GenericId<TN>;
+	/** The row as stored before this patch. `data` holds only the changed fields. */
+	getStoredDocument: GetStoredDocument<TN, DM>;
 	schema: S;
 };
 
@@ -59,6 +72,8 @@ export type ReplaceExtensionContext<
 	tableName: TN;
 	operation: "replace";
 	patchId: GenericId<TN>;
+	/** The row as stored before this replace (already loaded, so no extra read). */
+	getStoredDocument: GetStoredDocument<TN, DM>;
 	schema: S;
 };
 

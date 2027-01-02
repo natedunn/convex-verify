@@ -60,8 +60,8 @@ export const stampNewRows = createExtension(schema, async (input) => {
 	// status is required, so keep the stored one. createdAt is locked, so the
 	// replace already carries it over.
 	if (input.operation === "replace") {
-		const current = await input.ctx.db.get(input.tableName, input.patchId);
-		return { ...input.data, status: current?.status ?? "pending" };
+		const stored = await input.getStoredDocument();
+		return { ...input.data, status: stored.status };
 	}
 	return input.data;
 });

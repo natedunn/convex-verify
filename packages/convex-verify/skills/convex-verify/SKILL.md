@@ -1,6 +1,6 @@
 ---
 name: convex-verify
-description: Sets up and maintains convex-verify, a data integrity checker that makes ctx.db refuse Convex writes that break rules declared once in a schema-typed config (protectFromCaller and lockAfterInsert columns, unique rows and columns, links that refuse ids to missing rows and deletes that would leave rows pointing at nothing, extensions), with dry runs and audits. Use when adding convex-verify to a new or existing Convex app, upgrading from convex-verify 1.x or 2.x, adding a uniqueness or column rule, declaring a relationship between tables, blocking deletes, checking a write without making it, auditing for duplicates or broken links, or fixing COLUMN_RULE_ERROR, LINK_TARGET_MISSING, LINK_DELETE_BLOCKED, UNIQUE_ROW_VERIFICATION_ERROR, UNIQUE_COLUMN_VERIFICATION_ERROR or ID_TABLE_MISMATCH_ERROR.
+description: Sets up and maintains convex-verify, a data integrity checker that makes ctx.db refuse Convex writes that break rules declared once in a schema-typed config (protectFromCaller and lockAfterInsert columns, unique rows and columns, links that refuse ids to missing rows and deletes that would leave rows pointing at nothing, extensions), with dry runs and audits. Use when adding convex-verify to a new or existing Convex app, upgrading from convex-verify 1.x or 2.x, adding a uniqueness or column rule, declaring a relationship between tables, blocking deletes, checking a write without making it, auditing for duplicates or broken links, or fixing COLUMN_RULE_ERROR, LINK_TARGET_MISSING, LINK_DELETE_BLOCKED, UNIQUE_ROW_VERIFICATION_ERROR, UNIQUE_COLUMN_VERIFICATION_ERROR, ID_TABLE_MISMATCH_ERROR or DOCUMENT_NOT_FOUND_ERROR.
 ---
 
 # convex-verify
@@ -101,6 +101,7 @@ An extension gets the row about to be written and returns the row to write. Use 
 
 - **Its `ctx.db` can only read.** It changes the row being written, and nothing else. To write other rows, use a convex-helpers Trigger, which runs after the write, or code in the mutation.
 - **Take a single `input` parameter** so TypeScript narrows `input.data` by `input.tableName` and `input.operation`. On insert, `data` is typed as the whole document, but protected columns aren't in it until an extension writes them: don't read one from `input.data`.
+- **To see the rest of the row on a patch, call `await input.getStoredDocument()`**: the row before this write, typed by table, read once and shared by every extension. A patch's `data` holds only the changed fields. Don't write your own `ctx.db.get(tableName, patchId)` for it. It's `undefined` on insert.
 - **Set a locked column only on `"insert"`.** On a patch or replace, setting or changing it is refused.
 - **Write every required protected column on insert, and on replace unless it's also locked** (a replace carries locked columns over, and removes anything else left out). One still missing after the extensions ran is refused with `COLUMN_RULE_ERROR` and `rule: "protectFromCaller"`, whose message says an extension must write it: fix the extension, not the caller. Optional columns aren't checked, and in a union table only columns every member requires are.
 - **Put every column it writes in `protectFromCaller`,** unless callers may pass it too (a default the extension fills only when missing).
@@ -267,6 +268,7 @@ Every built-in failure is a `ConvexError` whose `data` has a `code` and a `messa
 | `LINK_TARGET_MISSING` | The link column points at a row that doesn't exist. `data.column` is the link column. |
 | `LINK_DELETE_BLOCKED` | Rows still point at the deleted row through a link. `data.link` is `{ from, to, linkColumn }`. Delete or relink them first. Nothing was deleted. |
 | `ID_TABLE_MISMATCH_ERROR` | A patch, replace or delete got an id from a different table than the one named |
+| `DOCUMENT_NOT_FOUND_ERROR` | A replace, a dry run of a patch or replace, or an extension's `getStoredDocument()` named a row that doesn't exist |
 | `EXTENSION_ERROR` | Dry runs only: an extension threw a `ConvexError`, kept in `data.data`. A real write throws the extension's own error. |
 
 A write throws these; a dry run or direct check returns them in `errors`. On the client, check `error instanceof ConvexError && error.data.code === "..."`. In a mutation, catch the error to react to a conflict (for example, return `existingId`). There is no `onFail` option.
